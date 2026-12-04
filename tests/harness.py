@@ -18,6 +18,8 @@ SCR = os.path.dirname(os.path.abspath(__file__))
 
 class H:
     PROMPTS = []
+    MODELS = []        # the model each AI request asked for
+    FAIL_MODELS = set()  # models the mock AI refuses (as if they couldn't be loaded)
     RESP = []          # [(substring, reply)] — first match wins
     DEFAULT = "OK."
     ss = None
@@ -52,6 +54,15 @@ class H:
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                cls.MODELS.append(req.get("model"))
+                if req.get("model") in cls.FAIL_MODELS:          # a model that can't be loaded
+                    b = json.dumps({"error": f"model {req.get('model')} could not be loaded"}).encode()
+                    self.send_response(400); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                    return
+                if "messages" not in req:                         # LM Studio's own /api/v1/chat format
+                    req["messages"] = [{"role": "system", "content": req.get("system_prompt") or ""},
+                                       {"role": "user", "content": req.get("input") or ""}]
                 prompt = "\n".join(m["content"] for m in req["messages"])
                 cls.PROMPTS.append(prompt)
                 user = req["messages"][-1]["content"]
@@ -64,7 +75,8 @@ class H:
         ss = importlib.util.module_from_spec(spec); sys.modules["ss"] = ss; spec.loader.exec_module(ss)
         cls.ss = ss
         ss.save_config(dict(ss.DEFAULT_CONFIG, data_dir=data, vault_dir=os.path.join(data, "vault"),
-                            lmstudio_url=f"http://127.0.0.1:{srv.server_port}/v1", model="mock-model"))
+                            lmstudio_url=f"http://127.0.0.1:{srv.server_port}/v1", model="mock-model",
+                            ai_names=False))   # most tests check the hidden-names path; test_names.py the other
         import tkinter as tk
         from tkinter import messagebox
         for n in ("showinfo", "showerror", "showwarning"):
@@ -87,6 +99,19 @@ class H:
             es[1].event_generate("<Return>")
             for _ in range(40):
                 root.update(); time.sleep(0.05)
+            if not hasattr(root, "_app"):      # the key press didn't reach the window (e.g. it isn't in front)
+                def buttons(w, out):
+                    for c in w.winfo_children():
+                        if c.winfo_class() == "TButton":
+                            out.append(c)
+                        buttons(c, out)
+                    return out
+                for b in buttons(root, []):
+                    if str(b.cget("text")) in ("Create vault", "Unlock"):
+                        b.invoke()
+                        break
+                for _ in range(40):
+                    root.update(); time.sleep(0.05)
             app = root._app
             app.lm_status = ["mock-model"]
             import gc
