@@ -32,7 +32,7 @@ import platform
 import sys
 
 APP_NAME = "Session Scribe"
-APP_BUILD = "2026.11.12.10"   # raised with every new version; computers sharing a data folder update to the newest
+APP_BUILD = "2026.12.08.1"   # raised with every new version; computers sharing a data folder update to the newest
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -81,6 +81,7 @@ import subprocess
 import copy
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -9296,6 +9297,9 @@ def run_gui():
                 "Noto Sans", "DejaVu Sans", "Helvetica")
     DOCF = pick("Aptos", "Calibri", "Segoe UI", "Helvetica Neue", "Carlito", "Noto Sans", "DejaVu Sans", "Helvetica")
     DISPLAY = pick("Segoe UI Variable Display", "Segoe UI", BODY)
+    # Page and section headings use a reading serif (Sitka ships with Windows; Georgia on a Mac), so the
+    # app reads like a clinician's notebook rather than a settings panel. Everything else stays sans.
+    SERIF = pick("Sitka Heading", "Sitka Subheading", "Georgia", "Gelasio", "Cambria", "DejaVu Serif", DISPLAY)
     SEMI = "Segoe UI Variable Text Semibold" in families
     F = {
         "body": tkfont.Font(family=BODY, size=10),
@@ -9304,12 +9308,11 @@ def run_gui():
                               weight="normal" if SEMI else "bold"),
         "caption": tkfont.Font(family=BODY, size=9),
         "caption_strong": tkfont.Font(family=BODY, size=9, weight="bold"),
-        "sub": tkfont.Font(family="Segoe UI Variable Display Semibold" if SEMI else DISPLAY, size=13,
+        "sub": tkfont.Font(family=SERIF, size=14, weight="bold"),
+        "title": tkfont.Font(family=SERIF, size=21, weight="bold"),
+        "hero": tkfont.Font(family=SERIF, size=26, weight="bold"),
+        "num": tkfont.Font(family="Segoe UI Variable Display Semibold" if SEMI else DISPLAY, size=22,
                            weight="normal" if SEMI else "bold"),
-        "title": tkfont.Font(family="Segoe UI Variable Display Semibold" if SEMI else DISPLAY, size=19,
-                             weight="normal" if SEMI else "bold"),
-        "hero": tkfont.Font(family="Segoe UI Variable Display Semibold" if SEMI else DISPLAY, size=24,
-                            weight="normal" if SEMI else "bold"),
         "strong_lg": tkfont.Font(family="Segoe UI Variable Text Semibold" if SEMI else BODY, size=11,
                                  weight="normal" if SEMI else "bold"),
         "icon": tkfont.Font(family=BODY, size=12, weight="bold"),
@@ -9334,16 +9337,19 @@ def run_gui():
 
     # --------------------------------------------------------------- colors
     PALETTES = {
-        "light": dict(bg="#fafafa", surface="#ffffff", surface2="#f3f3f3", sidebar="#f0f0f0",
-                      border="#e0e0e0", text="#1c1c1c", muted="#616161", accent="#005fb8",
-                      accent_soft="#dcebf7", on_accent="#ffffff", good="#0f7b0f", good_bg="#dff6dd",
-                      bad="#c42b1c", bad_bg="#fde7e9", warn="#8a5300", warn_bg="#fff4ce",
-                      select="#cce4f7", lock="#1c1c1c", lock_fg="#fafafa"),
+        # Light: a quiet consulting room — soft grey-green paper, white working surfaces, one deep teal
+        # for anything you act on.
+        "light": dict(bg="#f4f6f3", surface="#ffffff", surface2="#e9eee8", sidebar="#ebefe9",
+                      border="#d6ddd4", edge="#aab4a8", text="#1b2321", muted="#56625d", accent="#24645a",
+                      accent_hover="#1c5249", accent_soft="#dcebe6", on_accent="#ffffff", good="#2c6e37",
+                      good_bg="#e0efdd", bad="#a3311f", bad_bg="#f8e3de", warn="#7a5300", warn_bg="#f5ecce",
+                      select="#cfe4dd", lock="#1b2321", lock_fg="#f4f6f3"),
         "dark": dict(bg="#1c1c1c", surface="#2b2b2b", surface2="#232323", sidebar="#202020",
                      border="#3d3d3d", text="#fafafa", muted="#a8a8a8", accent="#57c8ff",
                      accent_soft="#1d3b4f", on_accent="#000000", good="#6ccb5f", good_bg="#1f3a1f",
                      bad="#ff99a4", bad_bg="#442726", warn="#f0c674", warn_bg="#433519",
-                     select="#264f78", lock="#101010", lock_fg="#fafafa"),
+                     select="#264f78", lock="#101010", lock_fg="#fafafa", edge="#4a4a4a",
+                     accent_hover="#7fd4ff"),
     }
     THEME = {"mode": "light", "P": PALETTES["light"], "sv": False}
     registered = []                                  # raw tk widgets that need recoloring
@@ -9427,38 +9433,189 @@ def run_gui():
         color_widget(w, role)
         return w
 
+    _IND = {}
+
+    def indicator_images(p):
+        """Checkbox and radio pictures in the theme's colours: an outlined box/circle, filled with the
+        accent and a white mark when on. Drawn once per theme (small, so cheap), at the screen's scale."""
+        n = max(14, px(16))
+        gap = px(7)                                   # space between the box and its label (left transparent)
+        rgb = lambda h: [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+        out = {}
+        for kind in ("check", "radio"):
+            for state in ("off", "on", "off_dis", "on_dis"):
+                img = _IND.get((kind, state))
+                if img is None or img.width() != n + gap:
+                    img = _IND[(kind, state)] = tk.PhotoImage(master=root, width=n + gap, height=n)
+                on = state.startswith("on")
+                dis = state.endswith("dis")
+                edge = rgb(p["muted"] if not dis else p["border"])
+                fill = rgb((p["accent"] if not dis else p["muted"]) if on else p["surface"])
+                mark = rgb(p["on_accent"])
+                bgc = rgb(p["bg"])
+                rows = []
+                c = (n - 1) / 2
+                rad = max(2, px(3))
+                for y in range(n):
+                    row = []
+                    for x in range(n):
+                        if kind == "radio":
+                            d = math.hypot(x - c, y - c)
+                            inside = max(0.0, min(1.0, c + 0.5 - d))          # anti-aliased disc
+                            ring = max(0.0, min(1.0, 1.0 - abs(d - (c - 0.6))))
+                            col = [b_ + (f_ - b_) * inside for b_, f_ in zip(bgc, fill)]
+                            if not on:
+                                col = [cc + (e_ - cc) * ring for cc, e_ in zip(col, edge)]
+                            if on and d <= n * 0.18:
+                                col = mark
+                        else:
+                            cx, cy = min(x, n - 1 - x), min(y, n - 1 - y)
+                            if cx < rad and cy < rad:
+                                d = math.hypot(rad - cx - 0.5, rad - cy - 0.5)
+                                inside = max(0.0, min(1.0, rad - d + 0.5))
+                                border_ = max(0.0, min(1.0, 1.0 - abs(d - (rad - 0.7))))
+                            else:
+                                inside = 1.0
+                                border_ = 1.0 if min(cx, cy) == 0 else 0.0
+                            col = [b_ + (f_ - b_) * inside for b_, f_ in zip(bgc, fill)]
+                            if not on:
+                                col = [cc + (e_ - cc) * border_ for cc, e_ in zip(col, edge)]
+                            row.append("#" + "".join(f"{int(round(v)):02x}" for v in col))
+                            continue
+                        row.append("#" + "".join(f"{int(round(v)):02x}" for v in col))
+                    rows.append(row)
+                if kind == "check" and on:                       # a tick, two strokes, ~2px thick
+                    w_ = max(1.6, n / 9)
+                    pts = [(n * 0.24, n * 0.52), (n * 0.42, n * 0.70), (n * 0.76, n * 0.32)]
+
+                    def seg_d(x, y, a_, b_):
+                        (x1, y1), (x2, y2) = a_, b_
+                        dx, dy = x2 - x1, y2 - y1
+                        t_ = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+                        return math.hypot(x - (x1 + t_ * dx), y - (y1 + t_ * dy))
+                    for y in range(n):
+                        for x in range(n):
+                            d = min(seg_d(x + 0.5, y + 0.5, pts[0], pts[1]), seg_d(x + 0.5, y + 0.5, pts[1], pts[2]))
+                            a_ = max(0.0, min(1.0, w_ / 2 + 0.5 - d))
+                            if a_ > 0:
+                                cur = rgb(rows[y][x])
+                                rows[y][x] = "#" + "".join(f"{int(round(c_ + (m_ - c_) * a_)):02x}"
+                                                           for c_, m_ in zip(cur, mark))
+                img.blank()
+                img.put(" ".join("{" + " ".join(r) + "}" for r in rows), to=(0, 0))
+                out[(kind, state)] = img
+        for kind, cls in (("check", "Checkbutton"), ("radio", "Radiobutton")):
+            name = f"SS{cls}.indicator"
+            try:
+                style.element_create(name, "image", out[(kind, "off")],
+                                     ("disabled", "selected", out[(kind, "on_dis")]),
+                                     ("disabled", out[(kind, "off_dis")]),
+                                     ("selected", out[(kind, "on")]), sticky="w")
+            except tk.TclError:
+                pass                                            # already made; the pictures were repainted
+            style.layout(f"T{cls}", [(f"T{cls}.padding", {"sticky": "nswe", "children": [
+                (name, {"side": "left", "sticky": ""}),
+                (f"T{cls}.focus", {"side": "left", "sticky": "w", "children": [
+                    (f"T{cls}.label", {"sticky": "nswe"})]})]})])
+            style.configure(f"T{cls}", padding=(0, px(2)), indicatormargin=0)
+
+    _TAB = {}
+
+    def tab_images(p):
+        """Notebook tabs as a plain underline: a hairline under every tab, a thick accent bar under the
+        one that's open."""
+        t = max(2, px(3))
+        for key, col, thick in (("off", p["border"], 1), ("hover", p["edge"], 1), ("on", p["accent"], t)):
+            img = _TAB.get(key)
+            if img is None or img.height() != t:
+                img = _TAB[key] = tk.PhotoImage(master=root, width=66, height=t)
+            img.put(p["bg"], to=(0, 0, 66, t))
+            img.put(col, to=(0, t - thick, 66, t))
+        try:
+            style.element_create("SSTab.underline", "image", _TAB["off"], ("selected", _TAB["on"]),
+                                 ("active", _TAB["hover"]), border=(1, 0, 1, 0), sticky="ew", height=t)
+        except tk.TclError:
+            pass
+        style.layout("TNotebook.Tab", [("SSTab.underline", {"side": "bottom", "sticky": "ew"}),
+                                       ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
+                                           ("Notebook.label", {"side": "top", "sticky": ""})]})])
+
     def fallback_styles(p):
-        """A clean flat look for when the Sun Valley theme isn't installed."""
+        """The app's own flat look (no external theme): visible hairline edges on every control, an
+        underline for tabs, slim scrollbars, and accent-filled checkboxes."""
         style.theme_use("clam")
         style.configure(".", background=p["bg"], foreground=p["text"], font=F["body"], bordercolor=p["border"],
                         lightcolor=p["bg"], darkcolor=p["bg"], troughcolor=p["surface2"],
                         focuscolor=p["accent"], selectbackground=p["select"], selectforeground=p["text"],
                         fieldbackground=p["surface"], insertcolor=p["text"])
-        style.configure("TButton", padding=(px(12), px(5)), relief="flat", background=p["surface"],
-                        bordercolor=p["border"], lightcolor=p["surface"], darkcolor=p["surface"])
-        style.map("TButton", background=[("pressed", p["surface2"]), ("active", p["accent_soft"])],
-                  bordercolor=[("focus", p["accent"])])
+        # buttons: white with a hairline edge you can actually see; hover tints with the accent
+        for name in ("TButton", "TMenubutton"):
+            style.configure(name, padding=(px(12), px(5)), relief="solid", borderwidth=1, background=p["surface"],
+                            bordercolor=p["edge"], lightcolor=p["surface"], darkcolor=p["surface"],
+                            arrowcolor=p["muted"], focuscolor=p["accent"], focusthickness=1)
+            style.map(name, background=[("disabled", p["bg"]), ("pressed", p["surface2"]), ("active", p["accent_soft"])],
+                      bordercolor=[("disabled", p["border"]), ("focus", p["accent"]), ("active", p["accent"])],
+                      lightcolor=[("pressed", p["surface2"]), ("active", p["accent_soft"])],
+                      darkcolor=[("pressed", p["surface2"]), ("active", p["accent_soft"])],
+                      foreground=[("disabled", p["muted"])])
+        style.configure("TMenubutton", padding=(px(12), px(5), px(8), px(5)), arrowsize=px(5))
         style.configure("Accent.TButton", background=p["accent"], foreground=p["on_accent"],
                         lightcolor=p["accent"], darkcolor=p["accent"], bordercolor=p["accent"])
-        style.map("Accent.TButton", background=[("pressed", p["accent"]), ("active", p["accent"])],
+        style.map("Accent.TButton", background=[("disabled", p["surface2"]), ("pressed", p["accent_hover"]),
+                                                ("active", p["accent_hover"])],
+                  lightcolor=[("disabled", p["surface2"]), ("active", p["accent_hover"])],
+                  darkcolor=[("disabled", p["surface2"]), ("active", p["accent_hover"])],
+                  bordercolor=[("disabled", p["border"]), ("active", p["accent_hover"])],
                   foreground=[("disabled", p["muted"])])
-        style.configure("TEntry", padding=px(5), fieldbackground=p["surface"], bordercolor=p["border"],
+        # quiet buttons (toggles, the ⋯ menus inside lists): no edge until you point at them
+        style.configure("Toolbutton", padding=(px(8), px(4)), background=p["bg"], bordercolor=p["bg"],
+                        lightcolor=p["bg"], darkcolor=p["bg"], relief="flat")
+        style.map("Toolbutton", background=[("pressed", p["surface2"]), ("active", p["accent_soft"])],
+                  bordercolor=[("active", p["edge"])], lightcolor=[("active", p["accent_soft"])],
+                  darkcolor=[("active", p["accent_soft"])])
+        style.configure("TEntry", padding=px(5), fieldbackground=p["surface"], bordercolor=p["edge"],
                         lightcolor=p["surface"], darkcolor=p["surface"])
-        style.map("TEntry", bordercolor=[("focus", p["accent"])])
-        style.configure("TCombobox", padding=px(4), fieldbackground=p["surface"], arrowcolor=p["text"])
-        style.configure("TSpinbox", padding=px(4), fieldbackground=p["surface"], arrowcolor=p["text"])
-        style.configure("TNotebook", background=p["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
-        style.configure("TNotebook.Tab", padding=(px(14), px(6)), background=p["bg"], bordercolor=p["border"],
-                        lightcolor=p["bg"], darkcolor=p["bg"])
-        style.map("TNotebook.Tab", background=[("selected", p["surface"])],
-                  lightcolor=[("selected", p["accent"])])
+        style.map("TEntry", bordercolor=[("focus", p["accent"])], lightcolor=[("focus", p["accent"])],
+                  fieldbackground=[("readonly", p["bg"])])
+        for name in ("TCombobox", "TSpinbox"):
+            style.configure(name, padding=px(4), fieldbackground=p["surface"], arrowcolor=p["muted"],
+                            bordercolor=p["edge"], lightcolor=p["surface"], darkcolor=p["surface"],
+                            background=p["surface"], arrowsize=px(12))
+            style.map(name, bordercolor=[("focus", p["accent"]), ("active", p["accent"])],
+                      fieldbackground=[("readonly", p["surface"])], selectbackground=[("readonly", p["surface"])],
+                      selectforeground=[("readonly", p["text"])], background=[("active", p["accent_soft"])],
+                      lightcolor=[("focus", p["accent"])])
+        style.configure("TNotebook", background=p["bg"], borderwidth=0, tabmargins=(0, 0, 0, px(8)))
+        style.configure("TNotebook.Tab", padding=(px(14), px(6), px(14), px(7)), background=p["bg"],
+                        foreground=p["muted"], borderwidth=0, font=F["body"])
+        style.map("TNotebook.Tab", background=[("selected", p["bg"]), ("active", p["bg"])],
+                  foreground=[("selected", p["text"]), ("active", p["text"])], expand=[("selected", (0, 0, 0, 0))])
+        tab_images(p)
         style.configure("Treeview", background=p["surface"], fieldbackground=p["surface"], borderwidth=0)
+        style.configure("Treeview.Heading", background=p["surface2"], foreground=p["muted"], relief="flat",
+                        bordercolor=p["border"], lightcolor=p["surface2"], darkcolor=p["surface2"])
+        style.map("Treeview.Heading", background=[("active", p["accent_soft"])])
         style.configure("TProgressbar", background=p["accent"], troughcolor=p["surface2"], bordercolor=p["surface2"],
                         lightcolor=p["accent"], darkcolor=p["accent"], thickness=px(6))
         style.configure("TLabelframe", background=p["bg"], bordercolor=p["border"])
         style.configure("TCheckbutton", background=p["bg"])
         style.configure("TRadiobutton", background=p["bg"])
-        style.configure("Toolbutton", padding=(px(10), px(4)), background=p["bg"])
+        style.map("TCheckbutton", background=[("active", p["bg"])])
+        style.map("TRadiobutton", background=[("active", p["bg"])])
+        indicator_images(p)
+        # slim scrollbars without arrows: a rounded-looking thumb on a quiet track
+        for o in ("Vertical", "Horizontal"):
+            style.layout(f"{o}.TScrollbar", [(f"{o}.Scrollbar.trough", {"sticky": "nswe", "children": [
+                (f"{o}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+        style.configure("TScrollbar", troughcolor=p["bg"], background=p["border"], bordercolor=p["bg"],
+                        lightcolor=p["border"], darkcolor=p["border"], arrowsize=px(9), gripcount=0, relief="flat")
+        style.map("TScrollbar", background=[("pressed", p["muted"]), ("active", p["edge"])],
+                  lightcolor=[("pressed", p["muted"]), ("active", p["edge"])],
+                  darkcolor=[("pressed", p["muted"]), ("active", p["edge"])])
+        style.configure("TSeparator", background=p["border"])
+        style.configure("TPanedwindow", background=p["bg"])
+        style.configure("Sash", sashthickness=px(6), gripcount=0, background=p["bg"], lightcolor=p["bg"],
+                        bordercolor=p["bg"])
 
     _CARD = {"img": None}
 
@@ -9494,7 +9651,7 @@ def run_gui():
         style.configure("Hero.TLabel", font=F["hero"], foreground=p["text"])
         style.configure("H2.TLabel", font=F["sub"], foreground=p["text"])
         style.configure("Strong.TLabel", font=F["strong"], foreground=p["text"])
-        style.configure("Section.TLabel", font=F["sub"], foreground=p["accent"])
+        style.configure("Section.TLabel", font=F["sub"], foreground=p["text"])
         style.configure("Muted.TLabel", foreground=p["muted"])
         style.configure("Caption.TLabel", font=F["caption"], foreground=p["muted"])
         style.configure("Warn.TLabel", foreground=p["warn"])
@@ -9502,7 +9659,9 @@ def run_gui():
         style.configure("BadStrong.TLabel", foreground=p["bad"], font=F["strong"])
         style.configure("Good.TLabel", foreground=p["good"])
         style.configure("Link.TLabel", foreground=p["accent"])
-        style.configure("Badge.TLabel", font=F["hero"], foreground=p["accent"])
+        style.configure("Badge.TLabel", font=F["num"], foreground=p["accent"])
+        style.configure("Num.TLabel", font=F["num"], foreground=p["text"])
+        style.configure("NumBad.TLabel", font=F["num"], foreground=p["bad"])
         for name, fg, cbg in (("Good", p["good"], p["good_bg"]), ("Bad", p["bad"], p["bad_bg"]),
                               ("Warn", p["warn"], p["warn_bg"]), ("Muted", p["muted"], p["surface2"]),
                               ("Accent", p["accent"], p["accent_soft"])):
@@ -9820,9 +9979,26 @@ def run_gui():
     def _autowrap(e):
         """Any label that wraps (wraplength set) re-wraps only when its container width genuinely changes,
         and never during scrolling."""
-        if time.monotonic() < _SCROLLING_UNTIL[0]:
-            return
         w = e.widget
+        if time.monotonic() < _SCROLLING_UNTIL[0]:
+            # Skipped while scrolling or while a page is being laid out — but come back to it, or a
+            # label that got its real width during the layout keeps wrapping wider than it can show
+            # (text cut off at the right edge).
+            if not getattr(w, "_aw_retry", False) and hasattr(w, "after"):
+                w._aw_retry = True
+
+                def again(w=w):
+                    w._aw_retry = False
+                    try:
+                        if w.winfo_exists():
+                            _autowrap(types.SimpleNamespace(widget=w, width=w.winfo_width()))
+                    except tk.TclError:
+                        pass
+                try:
+                    w.after(max(60, int((_SCROLLING_UNTIL[0] - time.monotonic()) * 1000) + 60), again)
+                except tk.TclError:
+                    pass
+            return
         if e.width <= px(60) or e.width == getattr(w, "_aw_last_w", None):
             return
         if not hasattr(w, "cget"):
@@ -14140,19 +14316,11 @@ def run_gui():
             r_todo_here = risk_todo(sessions)
             f_todo_here = followups_todo(sessions)
             n_here = len(g_todo_here) + len(r_todo_here) + len(f_todo_here)
-            btn_here = head.add(
-                ttk.Button(
-                    head,
-                    text=f"Refresh progress & risk ({n_here})" if n_here else "Refresh progress & risk",
-                    style="Accent.TButton" if n_here else "TButton",
-                    command=lambda: self.refresh_all_insights(only_client=client),
-                ),
-                gap=px(16),
-            )
-            if not sessions:
-                btn_here.config(state="disabled")
-            all_btn = head.add(ttk.Button(head, text="↻  Refresh all",
-                                          command=lambda: self.refresh_all_patients(only_client=client, select="insights")))
+            # one refresh: brings every check on this page and the case overview up to date (skips what's current)
+            all_btn = head.add(ttk.Button(head, text=f"↻  Refresh all ({n_here})" if n_here else "↻  Refresh all",
+                                          style="Accent.TButton" if n_here else "TButton",
+                                          command=lambda: self.refresh_all_patients(only_client=client, select="insights")),
+                               gap=px(16))
             if not sessions:
                 all_btn.config(state="disabled")
             top_prog = ttk.Frame(v)
@@ -15793,7 +15961,7 @@ def run_gui():
                 if not n:
                     continue
                 t_ = tiles.add(ttk.Frame(tiles, style="Card.TFrame", padding=(px(14), px(8))))
-                ttk.Label(t_, text=str(n), style="Hero.TLabel").pack(anchor="w")
+                ttk.Label(t_, text=str(n), style="NumBad.TLabel" if tone == "Bad" else "Num.TLabel").pack(anchor="w")
                 ttk.Label(t_, text=title, style="Bad.TLabel" if tone == "Bad" else "Muted.TLabel").pack(anchor="w")
             sc, box = scrollable(f)
             sc.pack(fill="both", expand=True, pady=(px(12), 0))
@@ -15814,29 +15982,28 @@ def run_gui():
                     seen_cids[cid].append(r)
                 dash_groups[key] = by_patient
                 sec_hdr = ttk.Frame(box)
-                sec_hdr.pack(fill="x", pady=(px(14), px(4)))
+                sec_hdr.pack(fill="x", pady=(px(18), px(6)))
+                ttk.Label(sec_hdr, text=title, style="H2.TLabel").pack(side="left")
                 ttk.Label(
                     sec_hdr,
-                    text=f"{title} ({len(rows)} item{'s' if len(rows) != 1 else ''} across {len(by_patient)} patient{'s' if len(by_patient) != 1 else ''})",
-                    style="Strong.TLabel",
-                ).pack(side="left")
-                ttk.Button(
-                    sec_hdr,
-                    text="✕  Dismiss list",
-                    command=lambda rs=rows: self.permanently_dismiss_dashboard_rows(rs),
-                ).pack(side="right", padx=(px(4), 0))
-                ttk.Button(
-                    sec_hdr,
-                    text="Hide list",
-                    command=lambda rs=rows: self.dismiss_dashboard_batch([(r["client"], r["dkey"]) for r in rs]),
-                ).pack(side="right")
+                    text=f"{len(rows)} item{'s' if len(rows) != 1 else ''}"
+                         + (f", {len(by_patient)} patients" if len(by_patient) > 1 else ""),
+                    style="Muted.TLabel",
+                ).pack(side="left", padx=(px(10), 0), pady=(px(3), 0))
                 all_cids = [cid for cid, _, _ in by_patient]
                 sec_widgets = []
-                min_all_btn = ttk.Button(
-                    sec_hdr,
-                    text="Expand all patients" if all((key, cid) in collapsed for cid in all_cids) else "Minimize all patients",
-                )
-                min_all_btn.pack(side="right", padx=(0, px(6)))
+                # the list's less-used actions live in one ⋯ menu, so the page isn't a wall of buttons
+                min_all_btn = doc_menu(sec_hdr, None, [
+                    ("Collapse or expand every patient", lambda: toggle_all_in_sec_ref[0]()),
+                    None,
+                    ("Hide this list (Unhide brings it back)",
+                     lambda rs=rows: self.dismiss_dashboard_batch([(r["client"], r["dkey"]) for r in rs])),
+                    ("Dismiss this list for good",
+                     lambda rs=rows: self.permanently_dismiss_dashboard_rows(rs)),
+                ])
+                min_all_btn.configure(style="Toolbutton")
+                min_all_btn.pack(side="right")
+                toggle_all_in_sec_ref = [None]
 
                 def toggle_all_in_sec(k=key, cids=all_cids, sw=sec_widgets, mb=min_all_btn):
                     col = self._get_dash_collapsed()
@@ -15850,10 +16017,9 @@ def run_gui():
                             col.discard((k, c_id))
                             ib.pack(fill="x", pady=(px(4), 0))
                             b.config(text=f"▼  {cd} ({cnt} item{'s' if cnt != 1 else ''})")
-                    mb.config(text="Expand all patients" if minimize else "Minimize all patients")
                     self._save_dash_collapsed()
 
-                min_all_btn.config(command=toggle_all_in_sec)
+                toggle_all_in_sec_ref[0] = toggle_all_in_sec
 
                 for cid, p_client, p_rows in by_patient:
                     is_min = (key, cid) in collapsed
@@ -15867,7 +16033,7 @@ def run_gui():
                     t_btn = ttk.Button(
                         p_hdr,
                         text=f"{'▶' if is_min else '▼'}  {code} ({len(p_rows)} item{'s' if len(p_rows) != 1 else ''})",
-                        command=None,
+                        command=None, style="Toolbutton",
                     )
 
                     def make_toggle(k=key, c_id=cid, cd=code, cnt=len(p_rows), ib=items_box, b=t_btn):
@@ -15888,22 +16054,19 @@ def run_gui():
                     t_btn.config(command=make_toggle())
                     t_btn.pack(side="left")
                     sec_widgets.append((cid, code, len(p_rows), items_box, t_btn))
+                    pm = doc_menu(p_hdr, None, [
+                        (f"Hide {code}'s items here",
+                         lambda c=p_client, rs=p_rows: self.dismiss_dashboard_items(c, [r["dkey"] for r in rs])),
+                        (f"Dismiss {code}'s items for good",
+                         lambda rs=p_rows: self.permanently_dismiss_dashboard_rows(rs)),
+                    ])
+                    pm.configure(style="Toolbutton")
+                    pm.pack(side="right")
                     ttk.Button(
                         p_hdr,
-                        text="✕",
-                        width=3,
-                        command=lambda rs=p_rows: self.permanently_dismiss_dashboard_rows(rs),
-                    ).pack(side="right", padx=(px(4), 0))
-                    ttk.Button(
-                        p_hdr,
-                        text="Hide client items",
-                        command=lambda c=p_client, rs=p_rows: self.dismiss_dashboard_items(c, [r["dkey"] for r in rs]),
-                    ).pack(side="right")
-                    ttk.Button(
-                        p_hdr,
-                        text="Open client",
+                        text="Open patient",
                         command=lambda c_id=cid: self.open_client(c_id),
-                    ).pack(side="right", padx=(0, px(6)))
+                    ).pack(side="right", padx=(0, px(4)))
 
                     for r in p_rows:
                         r_ = ttk.Frame(items_box)
@@ -15926,23 +16089,18 @@ def run_gui():
                             wraplength=px(580),
                             justify="left",
                         ).pack(side="left", padx=(px(6), 0))
-                        ttk.Button(
-                            r_,
-                            text="✕",
-                            width=3,
-                            command=lambda r=r: self.permanently_dismiss_dashboard_rows([r]),
-                        ).pack(side="right", padx=(px(4), 0))
-                        ttk.Button(
-                            r_,
-                            text="Hide",
-                            width=5,
-                            command=lambda r=r: self.dismiss_dashboard_items(r["client"], [r["dkey"]]),
-                        ).pack(side="right", padx=(px(4), 0))
+                        im = doc_menu(r_, None, [
+                            ("Hide (Unhide brings it back)",
+                             lambda r=r: self.dismiss_dashboard_items(r["client"], [r["dkey"]])),
+                            ("Dismiss for good", lambda r=r: self.permanently_dismiss_dashboard_rows([r])),
+                        ])
+                        im.configure(style="Toolbutton")
+                        im.pack(side="right")
                         ttk.Button(
                             r_,
                             text="Open",
                             command=lambda r=r: self.open_client(r["client"]["id"], select=r["select"]),
-                        ).pack(side="right")
+                        ).pack(side="right", padx=(0, px(4)))
                         if r["when"]:
                             ttk.Label(r_, text=fmt_date(r["when"]), style="Muted.TLabel").pack(side="right", padx=px(8))
                     if not is_min:
@@ -16946,7 +17104,6 @@ def run_gui():
             # ---- other tasks: everything you started that's running, paused or waiting its turn
             t_head = Flow(tf, gap=px(8))
             t_head.pack(fill="x", pady=(px(6), 0))
-            t_head.add(ttk.Label(t_head, text="Tasks", style="Section.TLabel"))
             t_count = t_head.add(ttk.Label(t_head, text="", style="Muted.TLabel"))
             ttk.Label(tf, text="Case overviews, refreshes, checks and anything else you start run one at a time, "
                               "top to bottom. Select one to pause it, move it, or cancel it — a paused task keeps "
