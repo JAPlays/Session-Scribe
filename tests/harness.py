@@ -39,6 +39,11 @@ class H:
         open(os.path.join(FAKE, "whisperx", "__init__.py"), "w").write("")
         sys.path.insert(0, FAKE)
         os.environ["HOME"] = home or tempfile.mkdtemp()
+        # On Windows the app keeps this computer's settings (config.json, hello.json, the task queue) in
+        # %LOCALAPPDATA%\Session Scribe, not under HOME: point it at a throwaway folder too, or a test run
+        # overwrites the real settings (and the real data folder setting) of whoever runs the tests.
+        os.environ["LOCALAPPDATA"] = tempfile.mkdtemp()
+        os.environ["APPDATA"] = tempfile.mkdtemp()
         data = data_dir or tempfile.mkdtemp()
 
         class LM(http.server.BaseHTTPRequestHandler):
@@ -74,6 +79,9 @@ class H:
         spec = importlib.util.spec_from_file_location("ss", APPFILE)
         ss = importlib.util.module_from_spec(spec); sys.modules["ss"] = ss; spec.loader.exec_module(ss)
         cls.ss = ss
+        tmp = os.path.realpath(tempfile.gettempdir())
+        if not os.path.realpath(ss.LOCAL_DIR).startswith(tmp) or not os.path.realpath(ss.CONFIG_PATH).startswith(tmp):
+            sys.exit(f"harness: refusing to run — the app's settings folder is {ss.LOCAL_DIR}, not a temp folder")
         ss.save_config(dict(ss.DEFAULT_CONFIG, data_dir=data, vault_dir=os.path.join(data, "vault"),
                             lmstudio_url=f"http://127.0.0.1:{srv.server_port}/v1", model="mock-model",
                             ai_names=False))   # most tests check the hidden-names path; test_names.py the other
