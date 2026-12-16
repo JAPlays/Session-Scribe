@@ -1,4 +1,4 @@
-"""Home: Hide, ✕, Hide list, Hide client items and ticking a follow-up update just those items — the page isn't
+"""Home: the ⋯ menus' Hide, Dismiss for good, Hide this list, Hide a patient's items, and ticking a follow-up update just those items — the page isn't
 rebuilt — with the counts, the hidden total and the Unhide button kept current."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,11 +30,11 @@ def script(app, root, V, h):
     # Hide one follow-up
     d1 = rows("followups")[0]
     w1 = reg["rows"][d1]["w"]
-    next(w for w in h.widgets(w1, "TButton") if w.cget("text") == "Hide").invoke(); h.pump(root, 0.5)
+    h.menu_action(w1, "Hide")(); h.pump(root, 0.5)
     same_page("Hide")
     h.ok("…its row is gone, the rest stay", not w1.winfo_exists() and len(rows("followups")) == 5)
     h.ok("…the counts follow: list header, tile, patient card, '1 hidden', Unhide (1)",
-         "Follow-ups to do (5 items across 3 patients)" in text() and "· 1 hidden" in text()
+         "Follow-ups to do" in text() and "5 items, 3 patients" in text() and "· 1 hidden" in text()
          and "Unhide dismissed (1)" in text() and reg["unhide"].winfo_manager() and
          reg["tiles"]["followups"][1].cget("text") == "5", text()[:600])
     h.ok("…and it's saved as hidden", any(d1 in (V.load_client(i).get("dismissed_dashboard") or []) for i in ids))
@@ -43,10 +43,10 @@ def script(app, root, V, h):
     cid1 = [i for i in ids if d1 in (V.load_client(i).get("dismissed_dashboard") or [])][0]
     d2 = next(d for d in rows("followups") if reg["rows"][d]["cid"] == cid1)
     card = reg["groups"][("followups", cid1)]["card"]
-    next(w for w in h.widgets(reg["rows"][d2]["w"], "TButton") if w.cget("text") == "✕").invoke(); h.pump(root, 0.5)
-    same_page("✕")
+    h.menu_action(reg["rows"][d2]["w"], "Dismiss for good")(); h.pump(root, 0.5)
+    same_page("Dismiss for good")
     h.ok("…an emptied patient card is removed", not card.winfo_exists() and ("followups", cid1) not in reg["groups"])
-    h.ok("…and the header says 4 items across 2 patients", "Follow-ups to do (4 items across 2 patients)" in text())
+    h.ok("…and the header says 4 items, 2 patients", "4 items, 2 patients" in text())
 
     # tick a follow-up
     d3 = rows("followups")[0]
@@ -58,13 +58,11 @@ def script(app, root, V, h):
 
     # Hide client items (one patient's homework), then Hide list (the rest)
     cid2 = reg["rows"][rows("homework")[1]]["cid"]
-    hdr_btn = next(w for w in h.widgets(reg["groups"][("homework", cid2)]["card"], "TButton")
-                   if w.cget("text") == "Hide client items")
-    hdr_btn.invoke(); h.pump(root, 0.5)
-    same_page("Hide client items")
+    h.menu_action(reg["groups"][("homework", cid2)]["card"], "items here")(); h.pump(root, 0.5)
+    same_page("Hide a patient's items")
     h.ok("…that patient's homework is gone", ("homework", cid2) not in reg["groups"] and len(rows("homework")) == 2)
     sec = reg["secs"]["followups"]["hdr"]
-    next(w for w in h.widgets(sec, "TButton") if w.cget("text") == "Hide list").invoke(); h.pump(root, 0.5)
+    h.menu_action(sec, "Hide this list")(); h.pump(root, 0.5)
     h.ok("Hide list removes the whole list, its tile and header", "followups" not in reg["secs"]
          and "followups" not in reg["tiles"] and not sec.winfo_exists() and app.page is page)
     hidden_now = reg["hidden"]

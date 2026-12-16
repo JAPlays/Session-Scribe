@@ -53,14 +53,25 @@ def script(app, root, V, h):
     h.ok("the dashboard is taller than the window", canvas() is not None and canvas().yview()[1] < 0.6,
          canvas() and canvas().yview())
 
-    for label, text in (("Hide", "Hide"), ("✕", "✕")):
+    def visible_item(text):
+        """A shown item "⋯" menu (one row's) inside the visible part of the page, and its entry with this text."""
+        for mb in h.widgets(app.page, "TMenubutton"):
+            if not on_screen(mb):
+                continue
+            act = next((it[1] for it in getattr(mb, "_entries", None) or []
+                        if it and it[0].startswith(text) and not isinstance(it[1], (list, tuple))), None)
+            if act:
+                return act
+        return None
+
+    for label, text in (("Hide", "Hide (Unhide"), ("Dismiss for good", "Dismiss for good")):
         scroll_to(0.5)
         before = top_px()
-        b = visible(text)
-        h.ok(f"a {label} button is on screen half way down", b is not None and before > 100, before)
-        if b is None:
+        act = visible_item(text)
+        h.ok(f"a {label} item is on screen half way down", act is not None and before > 100, before)
+        if act is None:
             continue
-        b.invoke(); h.pump(root, 1.5)
+        act(); h.pump(root, 1.5)
         after = top_px()
         h.ok(f"{label} keeps the place on the page (was {before:.0f}px, now {after:.0f}px)",
              after > 100 and abs(after - before) < 120, (before, after))

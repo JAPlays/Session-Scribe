@@ -169,6 +169,15 @@ class H:
         return next((w for w in cls.widgets(root, "TButton") if text in str(w.cget("text"))), None)
 
     @classmethod
+    def menu_action(cls, root, text):
+        """The command of the first "⋯" menu item (doc_menu) under root whose label contains text, or None."""
+        for mb in cls.widgets(root, "TMenubutton"):
+            for it in getattr(mb, "_entries", None) or []:
+                if it and not isinstance(it[1], (list, tuple)) and text in it[0]:
+                    return it[1]
+        return None
+
+    @classmethod
     def texts(cls, root):
         out = []
         for w in cls.widgets(root):
