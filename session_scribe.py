@@ -237,6 +237,7 @@ DEFAULT_CONFIG = {
     "remote_notify": True,      # desktop notification when a recording sent elsewhere is done
     "computer_id": "",          # this computer's id for handoffs (made once, kept locally)
     "remote_target": "",        # the queue's last "Run on" choice
+    "split_share": True,        # share each recording's transcription with the other computer when that's quicker
     "phone_relay": False,       # this computer answers the phone (questions, queue) and keeps its patient list current
     "phone_page_url": "",       # where the phone page is put (e.g. https://name.github.io/scribe/)
     "phone_client_id": "",      # the Google sign-in client ID baked into the phone page (public by design)
@@ -3442,7 +3443,7 @@ REMOTE_CHUNK = 4 << 20
 REMOTE_POLL_MS = 15_000              # how often each side checks the handoff folder
 REMOTE_FAST_MS = 6_000               # ...and how often while a handoff is actually in flight
 REMOTE_BEAT_SECS = 60                # how often "I'm open" is refreshed
-REMOTE_FINAL = ("done", "transcribed", "failed", "cancelled")
+REMOTE_FINAL = ("done", "transcribed", "failed", "cancelled", "partdone")
 REMOTE_CALLOFF_SECS = 2 * 3600       # a called-off job the other computer never confirms is tidied after this
 
 
@@ -3701,10 +3702,309 @@ def remote_drop_audio(root, jid):
 def remote_cleanup(root, jid):
     """Remove every trace of a finished job from the handoff folder."""
     for kind, name in (("jobs", jid + ".job"), ("jobs", jid + ".audio"), ("status", jid + ".st"),
-                       ("cancel", jid)):
+                       ("cancel", jid), ("results", jid + ".res")):
         p = os.path.join(root, kind, name)
         if os.path.exists(p):
             _quiet(os.remove, p)
+
+
+# ---- one recording, two computers: each transcribes part of it at the same time --------------
+# The computer you start on keeps the beginning and hands the rest (as a "part" job, through the same
+# encrypted handoff folder) to the other computer. Both parts share SPLIT_OVERLAP seconds of audio in
+# the middle: that's where the two transcripts are joined, and where the speakers each computer found
+# are matched up (who was talking in the shared stretch), with each speaker's voiceprint as a backup.
+#   remote/results/<id>.res        the part's transcript (encrypted), written by the computer that did it
+SPLIT_OVERLAP = 60.0                 # seconds both computers transcribe, around the cut
+SPLIT_MIN_PART = 5 * 60              # a part shorter than this isn't worth sending
+SPLIT_MIN_SAVING = 90                # ...nor is a split that saves less time than this (seconds)
+SPLIT_START_WAIT = 10 * 60           # the other computer hasn't started its part by then: do it here
+SPLIT_QUIET = 6 * 60                 # ...or has said nothing for this long while working on it
+_SPLIT_ACTIVE = set()                # part jobs this computer is waiting on right now
+
+
+def _iso_secs(s):
+    """Seconds since the epoch for an ISO time written by datetime.isoformat (0 if unreadable)."""
+    try:
+        return datetime.fromisoformat(str(s)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def tx_speed(model, device=None):
+    """This computer's transcription speed, for splitting a recording with another computer:
+    {"fixed": seconds whatever the length, "per_min": seconds per minute of audio, "device"}."""
+    t = timing_tx(model)
+    dev = device or t.get("last_device") or "cpu"
+    p = t.get(dev) or TX_DEFAULTS["cpu"]
+    return {"fixed": round(p["load"] + p["spk_load"], 1),
+            "per_min": round(sum(p[k] for k in TX_PER_MIN), 2), "device": dev, "n": p.get("n", 0)}
+
+
+def split_plan(duration, mine, theirs, sync_secs=60.0):
+    """Where to cut a recording of `duration` seconds so both computers finish at about the same time.
+    mine/theirs: tx_speed() of this computer / the other one. Returns {"cut", "mine", "theirs", "alone",
+    "together"} (seconds), or None when splitting wouldn't save enough time to be worth it."""
+    try:
+        lf, lr = float(mine["fixed"]), float(mine["per_min"]) / 60
+        hf, hr = float(theirs["fixed"]) + sync_secs, float(theirs["per_min"]) / 60
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not duration or lr <= 0 or hr <= 0:
+        return None
+    half = SPLIT_OVERLAP / 2
+    # lf + lr * (cut + half) == hf + hr * (duration - cut + half)
+    cut = (hf - lf + hr * (duration + half) - lr * half) / (lr + hr)
+    if cut < SPLIT_MIN_PART or duration - cut < SPLIT_MIN_PART:
+        return None
+    alone = lf + lr * duration
+    together = max(lf + lr * (cut + half), hf + hr * (duration - cut + half))
+    if alone - together < SPLIT_MIN_SAVING:
+        return None
+    return {"cut": round(cut, 1), "mine": round(lf + lr * (cut + half)), "theirs": round(hf + hr * (duration - cut + half)),
+            "alone": round(alone), "together": round(together)}
+
+
+def split_sync_secs(audio_path):
+    """A rough allowance for the recording to sync over to the other computer and the result back."""
+    try:
+        mb = os.path.getsize(audio_path) / 1e6
+    except OSError:
+        mb = 50.0
+    return 45.0 + mb / 2.0
+
+
+def remote_send_part(vault, root, me, host, audio_path, clip, cfg):
+    """Hand the other computer one part of a recording to transcribe (no patient details go with it)."""
+    job = {"id": uuid.uuid4().hex, "part": True, "from": me, "from_name": platform.node() or "the other computer",
+           "to": host["id"], "created": datetime.now().isoformat(timespec="seconds"),
+           "clip": [round(float(clip[0]), 3), round(float(clip[1]), 3)],
+           "language": cfg.get("language") or "", "min_speakers": cfg.get("min_speakers"),
+           "max_speakers": cfg.get("max_speakers")}
+    return remote_send(vault, root, job, audio_path)
+
+
+def remote_part_result(vault, root, jid):
+    """The finished part's transcript, once it has synced here (None until then)."""
+    try:
+        with open(os.path.join(root, "results", jid + ".res"), "rb") as f:
+            return json.loads(vault.fernet.decrypt(f.read()).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def remote_write_part(vault, root, jid, res):
+    vault._atomic_write(_rpath(root, "results", jid + ".res"),
+                        vault.fernet.encrypt(json.dumps(res).encode("utf-8")))
+
+
+def _split_words(segs):
+    """(time, speaker, seconds) for every timed word in a transcript."""
+    out = []
+    for s in segs or []:
+        for w in s.get("words") or []:
+            if w.get("start") is not None and w.get("speaker"):
+                st = float(w["start"])
+                out.append((st, str(w["speaker"]), max(0.05, float(w.get("end") or st) - st)))
+        if not s.get("words") and s.get("start") is not None and s.get("speaker"):
+            out.append((float(s["start"]), str(s["speaker"]), max(0.05, float(s.get("end") or 0) - float(s["start"]))))
+    return out
+
+
+def _cosine(a, b):
+    try:
+        num = sum(x * y for x, y in zip(a, b))
+        den = (sum(x * x for x in a) ** 0.5) * (sum(y * y for y in b) ** 0.5)
+        return num / den if den else 0.0
+    except TypeError:
+        return 0.0
+
+
+def split_speaker_map(a_segs, b_segs, lo, hi, a_voices=None, b_voices=None):
+    """{speaker in part B: the same person's label in part A}. First by who was talking in the stretch
+    both parts transcribed (lo..hi seconds), then by voiceprint, then — two people, one left on each
+    side — by elimination. A voice that can't be matched keeps a label of its own."""
+    a_w = [w for w in _split_words(a_segs) if lo <= w[0] <= hi]
+    b_w = [w for w in _split_words(b_segs) if lo <= w[0] <= hi]
+    votes = {}
+    j = 0
+    for t, sa, d in a_w:                       # each word in A, against B's word at the same moment
+        while j + 1 < len(b_w) and abs(b_w[j + 1][0] - t) <= abs(b_w[j][0] - t):
+            j += 1
+        if b_w and abs(b_w[j][0] - t) <= 0.6:
+            key = (b_w[j][1], sa)
+            votes[key] = votes.get(key, 0.0) + d
+    mapping, used = {}, set()
+    for (sb, sa), v in sorted(votes.items(), key=lambda kv: -kv[1]):
+        if sb not in mapping and sa not in used and v >= 1.0:
+            mapping[sb] = sa
+            used.add(sa)
+    a_spk = sorted({w[1] for w in _split_words(a_segs)})
+    b_spk = sorted({w[1] for w in _split_words(b_segs)})
+    if a_voices and b_voices:
+        pairs = sorted(((_cosine(b_voices[sb], a_voices[sa]), sb, sa) for sb in b_spk if sb in b_voices
+                        for sa in a_spk if sa in a_voices), reverse=True)
+        for sim, sb, sa in pairs:
+            if sim >= 0.5 and sb not in mapping and sa not in used:
+                mapping[sb] = sa
+                used.add(sa)
+    left_b = [sb for sb in b_spk if sb not in mapping]
+    left_a = [sa for sa in a_spk if sa not in used]
+    if len(left_b) == 1 and len(left_a) == 1:
+        mapping[left_b[0]] = left_a[0]
+        left_b = []
+    for i, sb in enumerate(left_b):
+        mapping[sb] = f"SPEAKER_B{i}"
+    return mapping
+
+
+def split_join(a_segs, b_segs, cut, a_voices=None, b_voices=None):
+    """One transcript from two parts that overlap around `cut`: part A up to a pause near the cut,
+    part B from there on, with B's speakers renamed to match A's."""
+    half = SPLIT_OVERLAP / 2
+    lo, hi = cut - half + 3, cut + half - 3                 # away from the edges, where words get cut off
+    a_w = sorted(w[0] for w in _split_words(a_segs) if lo <= w[0] <= hi)
+    join, gap = cut, -1.0
+    for x, y in zip(a_w, a_w[1:]):                           # the longest pause near the cut
+        if y - x > gap and abs((x + y) / 2 - cut) <= half - 5:
+            join, gap = (x + y) / 2, y - x
+    mapping = split_speaker_map(a_segs, b_segs, lo, hi, a_voices, b_voices)
+
+    def side(t, s_start):                 # True = this belongs to part A (before the join)
+        return float(t if t is not None else (s_start or 0)) < join
+
+    def keep(segs, before, rename=None):
+        out = []
+        for s in segs or []:
+            ws = s.get("words") or []
+            if ws:
+                # a word with no timing (a number the aligner couldn't place) goes with the word before it
+                kept, last = [], side(None, s.get("start"))
+                for w in ws:
+                    last = side(w.get("start"), s.get("start")) if w.get("start") is not None else last
+                    if last == before:
+                        kept.append(dict(w))
+                if not kept:
+                    continue
+                ns = dict(s, words=kept, text=" ".join((w.get("word") or "").strip() for w in kept).strip())
+                timed = [w for w in kept if w.get("start") is not None]
+                if timed:
+                    ns["start"] = float(timed[0]["start"])
+                    ns["end"] = float(timed[-1].get("end") or timed[-1]["start"])
+            else:
+                if side(None, s.get("start")) != before:
+                    continue
+                ns = dict(s)
+            if rename:
+                for w in ns.get("words") or []:
+                    if w.get("speaker"):
+                        w["speaker"] = rename.get(w["speaker"], w["speaker"])
+                if ns.get("speaker"):
+                    ns["speaker"] = rename.get(ns["speaker"], ns["speaker"])
+            out.append(ns)
+        return out
+    return keep(a_segs, True) + keep(b_segs, False, mapping)
+
+
+def transcribe_shared(audio_path, cfg, hf_token, progress, share=None):
+    """transcribe(), but with `share` ({"vault", "root", "me", "host"}: a linked computer that's open and
+    ready) the recording is split so both computers work on it at once — when that's quicker. If the
+    other computer can't take its part, fails, or goes quiet, this computer does that part itself."""
+    if not share:
+        return transcribe(audio_path, cfg, hf_token, progress)
+    vault_, root, host = share["vault"], share["root"], share["host"]
+    name = host.get("computer") or "your other computer"
+    duration = audio_seconds(audio_path)
+    mname = cfg.get("whisper_model") or "large-v3-turbo"
+    plan = split_plan(duration, tx_speed(mname), host.get("speed") or {}, split_sync_secs(audio_path))
+    if not plan:
+        return transcribe(audio_path, cfg, hf_token, progress)
+    cut, half = plan["cut"], SPLIT_OVERLAP / 2
+    progress(f"Sending the second part to {name}…", 0)
+    try:
+        job = remote_send_part(vault_, root, share["me"], host, audio_path, (cut - half, duration + 5), cfg)
+    except Exception as e:
+        print(f"[app] couldn't hand part of the recording to {name}: {e}", file=sys.stderr)
+        return transcribe(audio_path, cfg, hf_token, progress)
+    jid = job["id"]
+    _SPLIT_ACTIVE.add(jid)
+    there = {"st": None, "seen": time.time(), "t": None}
+
+    def look():
+        st = remote_status(vault_, root, jid)
+        if st and st.get("time") != there["t"]:
+            there.update(st=st, t=st.get("time"), seen=time.time())
+        return there["st"] or {}
+
+    def their_pct():
+        st = there["st"] or {}
+        if st.get("status") in ("partdone",):
+            return 100.0
+        return float(st["pct"]) if st.get("status") == "transcribing" and isinstance(st.get("pct"), (int, float)) \
+            else 0.0
+    mine_share = plan["mine"] / max(plan["mine"] + plan["theirs"], 1)
+    last_look = [0.0]
+
+    def prog(text, pct=None):
+        if time.time() - last_look[0] > 5:
+            last_look[0] = time.time()
+            _quiet(look)
+        mine = float(pct) if isinstance(pct, (int, float)) else None
+        both = None if mine is None else mine * mine_share + their_pct() * (1 - mine_share)
+        progress(f"{text.rstrip('…')} — first part here; {name}: {their_pct():.0f}%…", both)
+    ok = False
+    try:
+        extra_a = {}
+        a_segs, _dur_a, diar_a, al_a = transcribe(audio_path, dict(cfg, clip=[0.0, cut + half], want_voices=True),
+                                                  hf_token, prog, extra=extra_a)
+        res = None
+        while res is None:                         # this part's done: wait for the other computer's
+            check_cancelled()
+            st = look()
+            stage = st.get("status")
+            if stage == "partdone":
+                res = remote_part_result(vault_, root, jid)
+                if res is None and time.time() - there["seen"] > SPLIT_QUIET:
+                    break                          # says it's done, but the result never synced here
+            elif stage in ("failed", "cancelled"):
+                print(f"[app] {name} couldn't do its part: {st.get('error') or stage}", file=sys.stderr)
+                break
+            elif stage != "transcribing" and time.time() - there["seen"] > SPLIT_START_WAIT:
+                break                              # never started there (busy, asleep, closed)
+            elif stage == "transcribing" and time.time() - there["seen"] > SPLIT_QUIET:
+                break                              # started, then went quiet
+            if res is None:
+                p = their_pct()
+                eta = st.get("eta") if stage == "transcribing" else None
+                set_eta(eta)
+                progress(f"First part done — waiting for {name} to finish the second part"
+                         + (f" ({p:.0f}%)" if stage == "transcribing" else " (it hasn't started yet)") + "…",
+                         mine_share * 100 + p * (1 - mine_share))
+                time.sleep(3)
+        if res is not None:
+            b_segs, diar_b, al_b, b_voices = res.get("segments") or [], res.get("diarized"), res.get("aligned"), \
+                res.get("voices")
+        else:                                      # do the second part here after all
+            remote_cancel(root, jid)
+            remote_drop_audio(root, jid)
+            extra_b = {}
+
+            def prog_b(text, pct=None):
+                progress(f"{text.rstrip('…')} — second part, here ({name} couldn't)…",
+                         None if not isinstance(pct, (int, float)) else 50 + pct / 2)
+            b_segs, _dur_b, diar_b, al_b = transcribe(audio_path, dict(cfg, clip=[cut - half, duration + 5],
+                                                                       want_voices=True), hf_token, prog_b,
+                                                      extra=extra_b)
+            b_voices = extra_b.get("voices")
+        segs = split_join(a_segs, b_segs, cut, extra_a.get("voices"), b_voices)
+        ok = True
+        return segs, duration, bool(diar_a and diar_b), bool(al_a and al_b)
+    finally:
+        _SPLIT_ACTIVE.discard(jid)
+        if ok:
+            remote_cleanup(root, jid)
+        else:                                      # cancelled or failed here: call the other part off too
+            _quiet(remote_cancel, root, jid)
+            _quiet(remote_drop_audio, root, jid)
 
 
 def desktop_notify(title, message):
@@ -3822,9 +4122,9 @@ def _win_private_clip(text):
         user32.CloseClipboard()
 
 
-def _quiet(fn, *a):
+def _quiet(fn, *a, **k):
     try:
-        fn(*a)
+        fn(*a, **k)
     except Exception:
         pass
 
@@ -6869,7 +7169,7 @@ def checkpoint_for(audio_path, cfg, diarize):
     full = os.path.abspath(audio_path)
     who = json.dumps([full, st.st_size, st.st_mtime_ns, cfg.get("whisper_model") or "large-v3-turbo",
                       cfg.get("language") or "", bool(diarize), cfg.get("min_speakers"), cfg.get("max_speakers"),
-                      CHUNK_SECS, CKPT_VERSION])
+                      CHUNK_SECS, CKPT_VERSION] + ([list(cfg["clip"])] if cfg.get("clip") else []))
     name = _ckpt_tag("path:" + os.path.normcase(full))[:16] + "-" + _ckpt_tag("run:" + who)[:16]
     key = base64.urlsafe_b64encode(hmac.new(_CKPT["secret"], ("key:" + who).encode("utf-8"),
                                             hashlib.sha256).digest()).decode()
@@ -7082,7 +7382,16 @@ def _start_worker_log(audio_path):
 WORKER_RETRIES = 2                 # a worker that dies (or hangs) mid-way is started again this many times
 
 
-def transcribe(audio_path, cfg, hf_token, progress):
+def _clip_secs(cfg, audio_path):
+    """How much audio a transcription covers: the part (cfg["clip"]) or the whole recording."""
+    whole = audio_seconds(audio_path)
+    if not cfg.get("clip"):
+        return whole
+    c0, c1 = (float(x) for x in cfg["clip"][:2])
+    return max(1.0, (min(c1, whole) if whole else c1) - c0)
+
+
+def transcribe(audio_path, cfg, hf_token, progress, extra=None):
     """progress(text, percent). Runs WhisperX in its own process on this computer, so it can be
     stopped instantly (the session was discarded, the queue job was cancelled) and its memory is
     fully released afterwards. The audio never leaves the computer; results come back over a pipe.
@@ -7098,7 +7407,10 @@ def transcribe(audio_path, cfg, hf_token, progress):
     if ai_engine(cfg) == "builtin":
         ENGINE.make_room(cfg)          # a computer short on memory unloads the AI while it transcribes
     if os.environ.get("SESSION_SCRIBE_INPROC_TRANSCRIBE"):
-        return transcribe_here(audio_path, cfg, hf_token, progress, ckpt)
+        out = transcribe_here(audio_path, cfg, hf_token, progress, ckpt)
+        if extra is not None:
+            extra["voices"] = getattr(transcribe_here, "last_voices", None)
+        return out
     _SleepWatch.start()
     keep_awake(True)
     try:
@@ -7143,6 +7455,8 @@ def transcribe(audio_path, cfg, hf_token, progress):
                           f"{code}). If this keeps happening, the computer may be running out of memory "
                           "— try a smaller speech model in Settings. Details: Settings → “Transcription log”. "
                           "What was finished is kept: starting it again carries on from there.")
+    if extra is not None:
+        extra["voices"] = result.get("voices")
     return result["segments"], result["duration"], result["diarized"], result["aligned"]
 
 
@@ -7192,8 +7506,9 @@ def _transcribe_run(audio_path, cfg, hf_token, progress, ckpt, attempt=0):
         mname = cfg.get("whisper_model") or "large-v3-turbo"
         job = {"audio": audio_path, "hf_token": hf_token or "", "parent_pid": os.getpid(),
                "cfg": dict({k: cfg.get(k) for k in ("whisper_model", "language", "batch_size", "whisper_threads",
-                                                    "min_speakers", "max_speakers") if cfg.get(k) is not None},
-                           timing=timing_tx(mname), duration_hint=audio_seconds(audio_path)),
+                                                    "min_speakers", "max_speakers", "clip", "want_voices")
+                            if cfg.get(k) is not None},
+                           timing=timing_tx(mname), duration_hint=_clip_secs(cfg, audio_path)),
                "ckpt": ckpt}
         p.stdin.write((json.dumps(job) + "\n").encode("utf-8"))
         p.stdin.flush()
@@ -7349,7 +7664,7 @@ def transcribe_worker_main():
                                                                                eta=getattr(_TASK, "eta", None)),
                                                    job.get("ckpt"))
         send(t="r", segments=segs, duration=dur, diarized=diar, aligned=aligned,
-             timing=getattr(transcribe_here, "last_timing", None))
+             timing=getattr(transcribe_here, "last_timing", None), voices=getattr(transcribe_here, "last_voices", None))
     except ModuleNotFoundError as e:
         send(t="e", msg=friendly_error(e), missing_module=getattr(e, "name", None) or "whisperx")
     except Exception as e:
@@ -7538,6 +7853,11 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
             model = load_model()
         plan.begin("read", "Reading the recording…")
         audio = _stage("reading the audio file (FFmpeg)", whisperx.load_audio, audio_path)
+        clip_at = 0.0
+        if cfg.get("clip"):                                # one part of a recording shared between two computers
+            c0, c1 = (float(x) for x in cfg["clip"][:2])
+            clip_at = max(0.0, c0)
+            audio = audio[int(clip_at * sr):max(int(clip_at * sr) + sr, int(c1 * sr))]
         n = len(audio)
         duration = n / sr
         if bounds and saved.get("n") != n:                 # not the same audio after all: start over
@@ -7611,11 +7931,13 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
         aligned = any(w.get("start") is not None for s in segments for w in s.get("words") or [])
         result = {"segments": segments}
         diarized = False
+        voices = None
         if diarize:
             if spk_done is not None:
                 plan.begin("spk_load", "Speakers were already identified…")
                 import pandas as pd
                 segs = pd.DataFrame(spk_done["rows"], columns=["start", "end", "speaker"])
+                voices = spk_done.get("voices")
             else:
                 plan.begin("spk_load", "Loading the speaker model…")
                 DP = getattr(whisperx, "DiarizationPipeline", None)
@@ -7643,13 +7965,23 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
                 if hasattr(dm, "model"):
                     dm.model = _HookedPipeline(dm.model, hook)
                 plan.begin("spk", "Identifying speakers…")
-                segs = _stage("identifying speakers", _with_progress, lambda f: None, duration, dm, audio,
-                              min_speakers=int(cfg.get("min_speakers", 2)),
+                # a part shared with another computer also asks for each speaker's voiceprint, so the two
+                # parts' speakers can be matched up (WhisperX versions without it just give the speakers)
+                segs = _stage("identifying speakers", _with_progress, lambda f: None, duration,
+                              _call_with_optional, dm, {"return_embeddings": True} if cfg.get("want_voices") else {},
+                              audio, min_speakers=int(cfg.get("min_speakers", 2)),
                               max_speakers=int(cfg.get("max_speakers", 2)))
+                if isinstance(segs, tuple):
+                    segs, emb = segs[0], (segs[1] if len(segs) > 1 else None)
+                    try:
+                        voices = {str(k): [float(x) for x in v] for k, v in (emb or {}).items()}
+                    except Exception:
+                        voices = None
                 try:
                     ck.save("spk", {"rows": [{"start": float(r["start"]), "end": float(r["end"]),
                                               "speaker": str(r["speaker"])}
-                                             for r in segs[["start", "end", "speaker"]].to_dict("records")]})
+                                             for r in segs[["start", "end", "speaker"]].to_dict("records")],
+                                    "voices": voices})
                 except Exception:
                     pass
                 del dm
@@ -7662,7 +7994,11 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
     # a resumed run's times cover only part of the recording: not learned (they'd skew the estimates)
     transcribe_here.last_timing = None if resumed else {
         "device": device, "audio_secs": duration, "times": {k: round(v, 2) for k, v in plan.times.items()}}
-    return result["segments"], duration, diarized, aligned
+    transcribe_here.last_voices = voices
+    segments = result["segments"]
+    if clip_at:
+        segments = _shift_segments(segments, clip_at)     # times are the whole recording's, not the part's
+    return segments, duration, diarized, aligned
 
 
 def words_to_turns(segments, pause=2.0, smooth=True, min_dur=0.5, embed_gap=0.3):
@@ -23805,8 +24141,12 @@ def run_gui():
             self.progress_panel(f, "Starting…", length=520, always=not w.get("error"),
                                 owner=("wizard", id(w))).pack(anchor="w", fill="x", pady=(0, px(10)))
             ttk.Label(f, text="You can switch to other patients and notes while this runs. When it's done, "
-                              "a button at the bottom of the window brings you back here.\nNothing is sent anywhere — "
-                              "the audio is processed by WhisperX on this computer.", style="Muted.TLabel",
+                              "a button at the bottom of the window brings you back here.\n" +
+                              ("The audio is processed by WhisperX on this computer, and a long recording may be "
+                               "shared with your other linked computer (encrypted, through your synced data "
+                               "folder) so both work on it at once." if self.split_partner() else
+                               "Nothing is sent anywhere — the audio is processed by WhisperX on this computer."),
+                      style="Muted.TLabel",
                       justify="left").pack(anchor="w", pady=(10, 0))
             self.err_box = ttk.Frame(f)
             self.err_box.pack(fill="x", pady=16)
@@ -23832,9 +24172,10 @@ def run_gui():
         def start_transcription(self):
             w = self.wizard
             job_cfg, token, path = dict(cfg), self.settings.get("hf_token", ""), w["audio"]
+            share = self.split_partner()
 
             def job(progress):
-                segs, dur, diar, aligned = transcribe(path, job_cfg, token, progress)
+                segs, dur, diar, aligned = transcribe_shared(path, job_cfg, token, progress, share)
                 turns = words_to_turns(segs, smooth=bool(job_cfg.get("smooth_flicker", True)))
                 return turns, dur, diar, aligned
 
@@ -25284,6 +25625,8 @@ def run_gui():
             code = client.get("code", "")
             job_cfg, token, path = dict(cfg), self.settings.get("hf_token", ""), it["path"]
             live = {}                                     # the live-progress sender, for a handed-over recording
+            # your own recording: the other computer may take part of it (one sent here is done here, whole)
+            share = None if it.get("remote_from") else self.split_partner()
 
             def job(progress):
                 live["tok"] = current_token()
@@ -25292,7 +25635,7 @@ def run_gui():
                     progress(t, pct)                      # this computer's own bar (and stops if cancelled)
                     if live.get("pub"):
                         live["pub"].update(t, pct)        # never blocks: written on its own thread
-                segs, dur, diar, aligned = transcribe(path, job_cfg, token, prog)
+                segs, dur, diar, aligned = transcribe_shared(path, job_cfg, token, prog, share)
                 turns = words_to_turns(segs, smooth=bool(job_cfg.get("smooth_flicker", True)))
                 return turns, dur, diar, aligned
 
@@ -25545,7 +25888,15 @@ def run_gui():
                                          else R.get("can_tr", False)),
                                      "can_write": isinstance(self.lm_status, list) and bool(self.lm_status),
                                      "busy": bool(Q["running"]), "os": platform_info()["label"],
-                                     "build": APP_BUILD}}
+                                     "build": APP_BUILD, "split": 1,
+                                     "speed": tx_speed(cfg.get("whisper_model") or "large-v3-turbo"),
+                                     "can_diarize": speakers_on(self.settings.get("hf_token", ""))},
+                            "part_running": next((o[1] for o in [getattr(self, "task_owner", None)]
+                                                  if isinstance(o, tuple) and len(o) == 2 and o[0] == "part"),
+                                                 None),
+                            "parts_waiting": [jid for jid, pt in self._rem().get("parts", {}).items()
+                                              if not pt.get("started")],
+                            "split_active": set(_SPLIT_ACTIVE)}
                     threading.Thread(target=self._remote_scan, args=(snap,), daemon=True).start()
             finally:
                 # poll faster while a handoff is actually moving, so both progress bars keep step
@@ -25586,7 +25937,8 @@ def run_gui():
                         reason = None
                         if not remote_audio_ready(rr, j):
                             reason = "syncing"             # the recording itself is still arriving here
-                        elif not os.path.exists(os.path.join(vault.clients_dir, j.get("client_id", "") + ".enc")):
+                        elif not j.get("part") and not os.path.exists(
+                                os.path.join(vault.clients_dir, j.get("client_id", "") + ".enc")):
                             reason = "profile"             # the patient profile hasn't synced in yet
                         if reason:
                             if not running and snap["ackd"].get(j["id"]) != reason:
@@ -25616,10 +25968,20 @@ def run_gui():
                                     or age > REMOTE_CALLOFF_SECS):
                                 remote_cleanup(rr, j["id"])
                                 res.setdefault("cleaned", []).append(j["id"])
+                        elif j.get("part"):
+                            # part of a recording this computer is transcribing with the other one: if nothing
+                            # here is waiting for it any more (the app was closed mid-way), call it off
+                            if j["id"] not in snap["split_active"] and \
+                                    time.time() - _iso_secs(j.get("created")) > 120:
+                                remote_cancel(rr, j["id"])
+                                remote_drop_audio(rr, j["id"])
                         elif snap["rebuild"] and j["id"] not in snap["out"]:
                             res["mine"].append(j)           # sent before the app was last closed
                 if snap.get("running") and remote_cancelled(rr, snap["running"]):
                     res["kill"] = snap["running"]
+                if snap.get("part_running") and remote_cancelled(rr, snap["part_running"]):
+                    res["kill_part"] = snap["part_running"]
+                res["drop_parts"] = [jid for jid in snap.get("parts_waiting", ()) if remote_cancelled(rr, jid)]
                 res["drop"] = [jid for jid in snap.get("waiting_in", ()) if remote_cancelled(rr, jid)]
                 if snap.get("update_due"):
                     try:
@@ -25685,6 +26047,22 @@ def run_gui():
                     self.remote_drop_incoming(it, "cancelled")
                     if self._q()["running"]:
                         root.after(300, self.queue_next)
+            if res.get("kill_part"):
+                jid = res["kill_part"]
+                if self.cancel_task(("part", jid), "Part of a recording was called off on the other computer "
+                                                   "— stopped."):
+                    pt = self._rem().get("parts", {}).pop(jid, None)
+                    if pt:
+                        if pt.get("pub"):
+                            pt["pub"].close()
+                        self._part_wipe(pt)
+                    _quiet(remote_set_status, vault, remote_root(cfg), jid, "cancelled", host=platform.node())
+                    root.after(300, self._part_next)
+            for jid in res.get("drop_parts", ()):
+                pt = self._rem().get("parts", {}).pop(jid, None)
+                if pt and not pt.get("started"):
+                    self._part_wipe(pt)
+                    _quiet(remote_set_status, vault, remote_root(cfg), jid, "cancelled", host=platform.node())
             for j, path in res["incoming"]:
                 self.remote_take(j, path)
             changed = 0
@@ -25984,6 +26362,8 @@ def run_gui():
         # ---- worker side
         def remote_take(self, job, path):
             """A recording sent here from the other computer: run it through this computer's queue."""
+            if job.get("part"):
+                return self.remote_take_part(job, path)
             R, Q = self._rem(), self._q()
             if job["id"] in R["taken"] or any(it.get("remote_job") == job["id"] for it in Q["items"]):
                 return
@@ -26009,6 +26389,106 @@ def run_gui():
                 root.after(300, self.queue_next)
             else:
                 self.queue_refresh()
+
+        # ---- one recording, two computers (see transcribe_shared)
+        def split_partner(self):
+            """The linked computer to share a recording's transcription with, if one is open and ready
+            (called on the UI thread, before the transcription starts). None = do it all here."""
+            if not cfg.get("split_share", True) or vault.fernet is None:
+                return None
+            diarize = speakers_on(self.settings.get("hf_token", ""))
+            ready = [h for h in self._rem()["hosts"]
+                     if h.get("online") and h.get("split") and h.get("accepting") and h.get("can_transcribe")
+                     and not h.get("busy") and isinstance(h.get("speed"), dict)
+                     and (h.get("can_diarize") or not diarize)]
+            if not ready:
+                return None
+            h = min(ready, key=lambda h: float(h["speed"].get("per_min") or 1e9))
+            return {"vault": vault, "root": remote_root(cfg), "me": computer_id(cfg), "host": dict(h)}
+
+        def remote_take_part(self, job, path):
+            """Worker: part of a recording the other computer is transcribing too. It's transcribed here
+            and only the transcript goes back; it never becomes a session on this computer."""
+            R = self._rem()
+            parts = R.setdefault("parts", {})
+            if job["id"] in parts:
+                return
+            R["taken"].add(job["id"])
+            parts[job["id"]] = {"job": job, "path": path}
+            _quiet(remote_set_status, vault, remote_root(cfg), job["id"], "queued", host=platform.node())
+            self.set_status(f"{job.get('from_name') or 'Your other computer'} asked for help transcribing a "
+                            "recording — working on part of it here.")
+            self._part_next()
+
+        def _part_wipe(self, pt):
+            p = pt.get("path")
+            if p and os.path.dirname(os.path.abspath(p)) == os.path.abspath(os.path.join(LOCAL_DIR, "remote-audio")):
+                _quiet(wipe_file, p)
+            remote_drop_audio(remote_root(cfg), pt["job"]["id"])
+
+        def _part_next(self):
+            parts = self._rem().get("parts", {})
+            pt = next((x for x in parts.values() if not x.get("started")), None)
+            if pt is None:
+                return
+            job, rr = pt["job"], remote_root(cfg)
+            jid = job["id"]
+            if remote_cancelled(rr, jid):
+                parts.pop(jid, None)
+                self._part_wipe(pt)
+                _quiet(remote_set_status, vault, rr, jid, "cancelled", host=platform.node())
+                return root.after(100, self._part_next)
+            job_cfg = dict(cfg, clip=job["clip"], want_voices=True)
+            for k in ("language", "min_speakers", "max_speakers"):
+                if job.get(k) not in (None, ""):
+                    job_cfg[k] = job[k]
+            token, live = self.settings.get("hf_token", ""), {}
+
+            def work(progress):
+                live["tok"] = current_token()
+
+                def prog(t, pct=None):
+                    progress(t, pct)
+                    if live.get("pub"):
+                        live["pub"].update(t, pct)
+                extra = {}
+                segs, dur, diar, aligned = transcribe(pt["path"], job_cfg, token, prog, extra=extra)
+                return {"segments": segs, "duration": dur, "diarized": diar, "aligned": aligned,
+                        "voices": extra.get("voices")}
+
+            def finish(status, **extra):
+                if live.get("pub"):
+                    live["pub"].close()
+                parts.pop(jid, None)
+                self._part_wipe(pt)
+                checkpoint_clear(pt.get("path"))
+                _quiet(remote_set_status, vault, rr, jid, status, host=platform.node(), **extra)
+                root.after(200, self._part_next)
+
+            def done(res):
+                try:
+                    remote_write_part(vault, rr, jid, res)
+                except Exception as e:
+                    return finish("failed", error=f"Couldn't save the transcript: {e}")
+                finish("partdone")
+                self.set_status(f"Finished this computer's part of a recording for "
+                                f"{job.get('from_name') or 'your other computer'}.")
+
+            def failed(msg):
+                finish("failed", error=msg)
+            r = self.run_bg(work, done, failed, label=f"transcribing part of a recording for "
+                                                     f"{job.get('from_name') or 'your other computer'}",
+                            quiet=True, owner=("part", jid))
+            if r is True:
+                pt["started"] = True
+                _quiet(remote_set_status, vault, rr, jid, "transcribing", host=platform.node(), pct=0)
+
+                def alive():
+                    tok = live.get("tok")
+                    return tok is None or not tok.is_set()
+                live["pub"] = pt["pub"] = RemoteProgressPublisher(vault, rr, jid, "transcribing", alive=alive)
+            else:
+                root.after(5000, self._part_next)          # this computer is busy: try again shortly
 
         def test_engine(self, parent=None):
             """Settings: transcribe a few seconds of a generated tone (no patient data) through the very
@@ -26319,15 +26799,24 @@ def run_gui():
             oc.grid(row=7, column=1, columnspan=2, sticky="ew")
             remote_var = tk.BooleanVar(value=bool(cfg.get("remote_accept", True)))
             notify_var = tk.BooleanVar(value=bool(cfg.get("remote_notify", True)))
+            split_var = tk.BooleanVar(value=bool(cfg.get("split_share", True)))
 
             def save_remote():
                 cfg["remote_accept"], cfg["remote_notify"] = remote_var.get(), notify_var.get()
+                cfg["split_share"] = split_var.get()
                 save_config(cfg)
                 self._rem()["beat"] = 0                 # tell the other computer right away
             ttk.Checkbutton(oc, text="Run recordings sent from my other computer", variable=remote_var,
                             command=save_remote).pack(anchor="w")
             ttk.Checkbutton(oc, text="Notify me when they're done", variable=notify_var,
                             command=save_remote).pack(anchor="w", pady=(px(2), 0))
+            ttk.Checkbutton(oc, text="Transcribe together: split each recording with my other computer when "
+                                     "that's quicker", variable=split_var,
+                            command=save_remote).pack(anchor="w", pady=(px(2), 0))
+            ttk.Label(oc, text="Both computers work on the same recording at once — each takes a share that suits "
+                               "its speed — and it becomes one session here. Needs the other computer open, not "
+                               "busy, and set to run recordings sent from this one.",
+                      style="Caption.TLabel", wraplength=px(600), justify="left").pack(anchor="w", pady=(px(1), 0))
             hosts_lbl = ttk.Label(oc, text="", style="Muted.TLabel", wraplength=px(600), justify="left")
             hosts_lbl.pack(fill="x", pady=(px(4), 0))
 
@@ -26882,7 +27371,7 @@ def run_gui():
                                                     + [x.strip() for x in extra_var.get().split(",") if x.strip()]),
                            "appearance": next((k for k, v in APPEARANCE.items() if v == appear_var.get()), "system"),
                            "date_format": next((k for k, v in DATE_FORMATS.items() if v == datefmt_var.get()), "iso"),
-                           "remote_accept": remote_var.get(),
+                           "remote_accept": remote_var.get(), "split_share": split_var.get(),
                            "touch_scroll": next((k for k, v in TOUCH_MODES.items() if v == touch_var.get()), "auto"),
                            "ai_names": bool(names_var.get())}
                 except NetworkBlocked as e:

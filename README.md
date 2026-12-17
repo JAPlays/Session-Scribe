@@ -43,6 +43,10 @@ at the top of the file. Every build is a commit in this repository, so the histo
   today's sessions, and ask the patient AI.
 - **Two computers.** Computers that share the data folder keep each other on the newest build. The
   newer program is published to the data folder encrypted with the vault password.
+  **Transcribe together** (Settings → Folders & sync) splits a long recording between both computers
+  when that's quicker. Each computer takes a share that suits its learned speed. They overlap by a
+  minute in the middle, where the two transcripts are joined and the speakers are matched up. If the
+  other computer doesn't start or goes quiet, this one does the rest itself.
 
 ## Folders
 
@@ -94,6 +98,8 @@ python tests/test_refresh_one.py
 python tests/test_builtin_ai.py     # installer builds: built-in AI, hardware fitting (fake llama-server)
 python tests/test_touch_and_map.py  # finger scrolling, session maps from transcript timestamps, Themes labels
 python tests/test_names.py          # patient names for the AI: on by default, hidden per patient or for all
+python tests/test_split_transcribe.py  # one recording on two computers: the split, the join, the fallback
+python tests/test_split_worker.py      # ...the helping computer's side
 ```
 
 Each test opens the app window briefly and prints `N/N checks passed`. On Linux, run them under
