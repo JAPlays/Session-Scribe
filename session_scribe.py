@@ -32,7 +32,11 @@ import platform
 import sys
 
 APP_NAME = "Session Scribe"
+<<<<<<< Updated upstream
 APP_BUILD = "2026.12.17.1"   # raised with every new version; computers sharing a data folder update to the newest
+=======
+APP_BUILD = "2026.12.16.2"   # raised with every new version; computers sharing a data folder update to the newest
+>>>>>>> Stashed changes
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -241,6 +245,8 @@ DEFAULT_CONFIG = {
     "phone_relay": False,       # this computer answers the phone (questions, queue) and keeps its patient list current
     "phone_page_url": "",       # where the phone page is put (e.g. https://name.github.io/scribe/)
     "phone_client_id": "",      # the Google sign-in client ID baked into the phone page (public by design)
+    "browser_fill": False,      # the Chrome extension can fill TheraNest from a document you send it (this computer)
+    "browser_fill_hash": "",    # …the hash of its pairing code's secret (the secret itself is never kept)
 }
 WHISPER_MODELS = ["large-v3-turbo", "large-v3", "medium.en", "small.en"]
 ROLES = ["Clinician", "Patient", "Parent/Guardian", "Other"]
@@ -495,7 +501,7 @@ with [VERIFY].
 - Everything you write is a DRAFT the clinician will review, edit, and sign."""
 
 DEFAULT_NOTE_TEMPLATE = """Write the progress note for this session in the agency's progress-note \
-style: the narrative paragraph, then two short lists below it.
+style: the narrative paragraph (the Session Focus), then two short lists and a risk assessment below it.
 
 The narrative paragraph (the agency's style):
 - ONE narrative paragraph of about 4-7 sentences (roughly 70-150 words). No headings or bullet \
@@ -515,13 +521,11 @@ is provided below.
 - Name an approach consistent with the clinician's orientation ({orientation}) only when the \
 session supports it; if the approach used is unclear, write [VERIFY: approach].
 - If the patient late-cancelled or did not show, write only a brief statement documenting that.
-- If ANY safety concern came up (suicidal ideation, self-harm, homicidal ideation, abuse), add \
-one factual sentence documenting it and how it was addressed. If none came up, do not add a \
-safety statement.
+- Safety concerns go in the Risk Assessment section below, not in the paragraph.
 - Where it fits naturally, connect to the previous session or treatment goals in a short clause.
 
-Then, after one blank line, these two sections, exactly in this form (plain text, one item per line, \
-each line starting with "- "):
+Then, after one blank line, these three sections, exactly in this form (plain text; in the two lists \
+one item per line, each line starting with "- "):
 
 Therapeutic Interventions Used:
 - [intervention]
@@ -530,6 +534,18 @@ Therapeutic Interventions Used:
 Planned Interventions (For future sessions):
 - [intervention]
 - [intervention]
+
+Risk Assessment:
+[1-3 factual sentences]
+
+Rules for the Risk Assessment:
+- Document only what the transcript shows. If suicidal ideation, self-harm, homicidal ideation, \
+abuse or neglect, or another safety concern came up: what was said (in brief), what the counselor \
+asked or did (screening questions, safety planning, consultation), and the patient's response.
+- Write that the patient denied SI/HI (or any other risk) ONLY if the transcript shows the counselor \
+asking and the patient denying it.
+- If risk wasn't discussed in the recording, write exactly: "[VERIFY: risk assessment not captured \
+in recording]". Never write "No risk" or "denied" without the transcript showing it.
 
 Rules for the two lists:
 - Use the agency manual's intervention terms (its keywords for the therapeutic intervention \
@@ -546,8 +562,9 @@ would do, continue or assign next time (homework included). Then interventions t
 this session's themes and the treatment plan's goals and interventions (when provided), consistent \
 with the clinician's orientation ({orientation}). Don't plan anything the session or plan doesn't \
 support.
-- The manual's example notes show only the paragraph; still add both lists after it.
-- Late cancel / no-show: write only the brief statement, with no lists.
+- The manual's example notes show only the paragraph; still add both lists and the Risk Assessment \
+after it.
+- Late cancel / no-show: write only the brief statement, with no lists and no Risk Assessment.
 
 Session details
 Patient code: {client_code}
@@ -935,6 +952,7 @@ OLD_TEMPLATE_HASHES = {
     "1b5b48d2628a4cc14491b1191c04bffb1b65eb7c6eb2621ef4bfa45cfb9bcc3b",   # v2 overview
     "298ba9a3e976f5131273e0a49f63233342b76fca6c5d1f92a5e07a8362f07aa5",   # v2 case overview
     "f08f9585b19702cdfad094aabc9701b37ea0826cab44183b26c135105f92b825",   # v3 note (before the interventions sections)
+    "03e2bfe286b1305013107d28f5a63b883ec9cf999e0d0b7320d4c3ba5cc896d7",   # v4 note (before the Risk Assessment section)
     "7e3dd7332eff7b3dd71c4cfaaccddca9abf0691d1498afc76d3916bfd5adb382",   # parent-only contact note
     "3a40a09b7be08e52b27c4f8790bbc160e185bdd4045220b81b4787a429074940",   # parent-only contact summary
 }
@@ -10209,14 +10227,16 @@ def current_plan(client):
 
 NOTE_USED_RE = re.compile(r"(?im)^\s*therapeutic interventions used\s*:?\s*$")
 NOTE_PLANNED_RE = re.compile(r"(?im)^\s*planned interventions\b[^\n]*$")
+NOTE_RISK_RE = re.compile(r"(?im)^\s*risk assessment\s*:[ \t]*")
 
 
 def note_sections(text):
-    """A progress note's parts: (paragraph, interventions used, planned interventions).
-    The lists are '' when the note doesn't have them (older or imported notes)."""
+    """A progress note's parts: (paragraph, interventions used, planned interventions, risk assessment) —
+    TheraNest's Session Focus, Therapeutic Intervention, Planned Intervention and Risk Assessment boxes.
+    The later parts are '' when the note doesn't have them (older or imported notes)."""
     text = text or ""
-    u, pl = NOTE_USED_RE.search(text), NOTE_PLANNED_RE.search(text)
-    cuts = sorted(m.start() for m in (u, pl) if m)
+    u, pl, rk = NOTE_USED_RE.search(text), NOTE_PLANNED_RE.search(text), NOTE_RISK_RE.search(text)
+    cuts = sorted(m.start() for m in (u, pl, rk) if m)
     body = text[:cuts[0]] if cuts else text
 
     def part(m):
@@ -10224,7 +10244,7 @@ def note_sections(text):
             return ""
         nxt = [c for c in cuts if c > m.start()]
         return text[m.end():nxt[0] if nxt else len(text)].strip()
-    return body.strip(), part(u), part(pl)
+    return body.strip(), part(u), part(pl), part(rk)
 
 
 def plan_for_ehr(text):
@@ -13685,6 +13705,160 @@ def hello_disable():
         pass
 
 
+# ---- Fill TheraNest from Chrome ---------------------------------------------------------------------------
+# The Session Scribe Chrome extension (browser-extension/) fills TheraNest's boxes from a note. It talks only
+# to this app, on this computer (127.0.0.1); nothing goes anywhere else, and TheraNest gets the text the same
+# way as if you'd typed it. The app hands over one document at a time, only after you click "Send to browser"
+# on it, for 2 minutes (like the clipboard), and never while locked. Every request needs the pairing code's
+# secret (made in Settings, kept here only as a hash); web pages can't get in (no CORS, Host checked).
+BRIDGE_PORT = 47821
+BRIDGE_ARM_SECS = 120
+BRIDGE_PARTS = ("paragraph", "used", "planned", "risk", "note", "overview", "plan")   # the extension's box names
+
+
+def bridge_new_code(port=BRIDGE_PORT):
+    """A new pairing code ("SS1-<port>-<secret>") and the hash the app keeps of its secret."""
+    secret = secrets.token_urlsafe(18)
+    return f"SS1-{port}-{secret}", hashlib.sha256(secret.encode()).hexdigest()
+
+
+class BrowserBridge:
+    """The extension's door into the app: GET /v1/status (no patient text), GET /v1/fill (the document you
+    sent, while it's ready), POST /v1/done (it was filled in: the app stops offering it)."""
+
+    def __init__(self, token_hash, is_locked=lambda: False, on_event=None, port=BRIDGE_PORT):
+        self.token_hash = token_hash or ""
+        self.is_locked = is_locked
+        self.on_event = on_event or (lambda kind, info: None)
+        self.port = port
+        self._lock = threading.Lock()
+        self._ready = None                     # {"code", "what", "date", "parts", "until"}
+        self._fails = collections.deque()       # times of wrong secrets (a guesser is shut out for a minute)
+        self._srv = None
+
+    # -- what's on offer (called from the app)
+    def arm(self, code, what, date, parts, secs=BRIDGE_ARM_SECS):
+        parts = {k: v.strip() for k, v in (parts or {}).items() if k in BRIDGE_PARTS and (v or "").strip()}
+        with self._lock:
+            self._ready = {"code": code or "", "what": what or "", "date": date or "", "parts": parts,
+                           "until": time.time() + secs} if parts else None
+        return bool(parts)
+
+    def disarm(self):
+        with self._lock:
+            self._ready = None
+
+    def ready(self):
+        with self._lock:
+            r = self._ready
+            if r and time.time() >= r["until"]:
+                self._ready = r = None
+            return dict(r) if r else None
+
+    # -- the server
+    def start(self):
+        if self._srv is not None:
+            return self.port
+        import http.server
+        bridge = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            server_version = "SessionScribe"
+            sys_version = ""
+
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None):
+                body = json.dumps(obj if obj is not None else {}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _allowed(self):
+                """Only the paired extension: right Host (no DNS rebinding), no web page origin, right secret."""
+                host = (self.headers.get("Host") or "").lower()
+                if host not in (f"127.0.0.1:{bridge.port}", f"localhost:{bridge.port}"):
+                    self._send(403, {"error": "wrong host"})
+                    return False
+                origin = self.headers.get("Origin") or ""
+                if origin and not origin.startswith("chrome-extension://"):
+                    self._send(403, {"error": "not from the extension"})
+                    return False
+                now = time.time()
+                with bridge._lock:
+                    while bridge._fails and now - bridge._fails[0] > 60:
+                        bridge._fails.popleft()
+                    if len(bridge._fails) >= 5:
+                        self._send(429, {"error": "too many wrong pairing codes — wait a minute"})
+                        return False
+                secret = self.headers.get("X-Session-Scribe-Token") or ""
+                good = bool(bridge.token_hash) and hmac.compare_digest(
+                    hashlib.sha256(secret.encode()).hexdigest(), bridge.token_hash)
+                if not good:
+                    if secret:              # only a wrong secret counts (a web page can't send one at all)
+                        with bridge._lock:
+                            bridge._fails.append(now)
+                    self._send(401, {"error": "not paired — enter the pairing code from Session Scribe's Settings"})
+                    return False
+                return True
+
+            def do_OPTIONS(self):                       # a web page's CORS preflight: never allowed
+                self._send(403, {"error": "not allowed"})
+
+            def do_GET(self):
+                if not self._allowed():
+                    return
+                locked = bool(bridge.is_locked())
+                r = None if locked else bridge.ready()
+                if self.path == "/v1/status":
+                    return self._send(200, {"app": APP_NAME, "locked": locked, "ready": r and {
+                        "code": r["code"], "what": r["what"], "date": r["date"], "parts": sorted(r["parts"]),
+                        "expires_in": max(0, int(r["until"] - time.time()))}})
+                if self.path == "/v1/fill":
+                    if locked:
+                        return self._send(423, {"error": "Session Scribe is locked"})
+                    if not r:
+                        return self._send(404, {"error": "nothing sent — click Send to browser in Session Scribe"})
+                    bridge.on_event("fetched", {"code": r["code"], "what": r["what"]})
+                    return self._send(200, {"code": r["code"], "what": r["what"], "date": r["date"],
+                                            "parts": r["parts"]})
+                self._send(404, {"error": "no such thing"})
+
+            def do_POST(self):
+                if not self._allowed():
+                    return
+                if self.path != "/v1/done":
+                    return self._send(404, {"error": "no such thing"})
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    info = json.loads(self.rfile.read(min(n, 4096)) or b"{}") if n else {}
+                except (ValueError, OSError):
+                    info = {}
+                r = bridge.ready()
+                bridge.disarm()
+                bridge.on_event("filled", {"code": r["code"] if r else "", "what": r["what"] if r else "",
+                                           "boxes": int(info.get("boxes") or 0) if isinstance(info, dict) else 0})
+                self._send(200, {"ok": True})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        srv.daemon_threads = True
+        self.port = srv.server_address[1]
+        self._srv = srv
+        threading.Thread(target=srv.serve_forever, daemon=True, name="browser-bridge").start()
+        return self.port
+
+    def stop(self):
+        srv, self._srv = self._srv, None
+        self.disarm()
+        if srv is not None:
+            _quiet(srv.shutdown)
+            _quiet(srv.server_close)
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -15574,8 +15748,12 @@ def run_gui():
                 tidied = tidy_all_imported(vault)     # once per imported record, all patients
             except Exception:
                 pass                                   # never block opening the app over this
+            self.bridge = None
+            err = self.bridge_start()                  # Fill TheraNest from Chrome, if turned on (127.0.0.1 only)
             self.refresh_clients()
             self.show_home()
+            if err:
+                self.set_status(err)
             if any(tidied):
                 self.set_status(f"Tidied {tidied[0]} previously imported note(s)"
                                 + (f" and {tidied[1]} treatment plan(s)" if tidied[1] else "")
@@ -16519,14 +16697,14 @@ def run_gui():
                     self.setup_win["log"](m[1])
 
         # ------------------------------------------------------ clipboard
-        def copy(self, text, what):
+        def copy(self, text, what, where="TheraNest"):
             if not (text or "").strip():
                 return
             if not set_private_clipboard(text):
                 root.clipboard_clear()
                 root.clipboard_append(text)
             self.clip = text
-            self.set_status(f"{what} copied — paste it into TheraNest. The clipboard clears in 2 minutes.")
+            self.set_status(f"{what} copied — paste it into {where}. The clipboard clears in 2 minutes.")
             self._clip_timer()
 
         def _text_copy(self, w, cut=False):
@@ -16563,9 +16741,10 @@ def run_gui():
                     return messagebox.showinfo(APP_NAME, f"This note has no “{label}” section. (Notes written "
                                                          "before this was added, and imported notes, don't.)")
                 self.copy(part, label)
-            return [("Note paragraph only", lambda: pick(0, "Note paragraph")),
+            return [("Session focus (the paragraph)", lambda: pick(0, "Session focus")),
                     ("Therapeutic Interventions Used", lambda: pick(1, "Therapeutic Interventions Used")),
-                    ("Planned Interventions (For future sessions)", lambda: pick(2, "Planned Interventions"))]
+                    ("Planned Interventions (For future sessions)", lambda: pick(2, "Planned Interventions")),
+                    ("Risk Assessment", lambda: pick(3, "Risk Assessment"))]
 
         def note_copy_menu(self, parent, get):
             """'Copy part ▾': the paragraph, or either interventions list, for TheraNest's separate boxes."""
@@ -16584,6 +16763,61 @@ def run_gui():
             except tk.TclError:
                 pass
             self.clip = None
+
+        # ------------------------------------------ Fill TheraNest from Chrome
+        def bridge_start(self):
+            """Open the extension's door (127.0.0.1 only) if it's turned on and paired. Returns an error or ''."""
+            if not (cfg.get("browser_fill") and cfg.get("browser_fill_hash")):
+                return ""
+            b = getattr(self, "bridge", None)
+            if b is not None:
+                b.token_hash = cfg["browser_fill_hash"]
+                return ""
+            b = BrowserBridge(cfg["browser_fill_hash"], is_locked=lambda: self.locked,
+                              on_event=lambda kind, info: self.msgs.put(("call", lambda: self._bridge_event(kind, info))),
+                              port=int(os.environ.get("SS_BRIDGE_PORT") or BRIDGE_PORT))
+            try:
+                b.start()
+            except OSError as e:
+                return f"Couldn't open port {b.port} on this computer ({e.strerror or e}). Is another copy running?"
+            self.bridge = b
+            return ""
+
+        def bridge_stop(self):
+            b, self.bridge = getattr(self, "bridge", None), None
+            if b is not None:
+                b.stop()
+
+        def send_to_browser(self, code, what, date, parts):
+            """Offer this document to the Chrome extension for 2 minutes (one at a time; locking takes it back)."""
+            err = self.bridge_start()
+            if err or getattr(self, "bridge", None) is None:
+                return messagebox.showinfo(APP_NAME, err or "Turn on Fill TheraNest from Chrome in Settings first, "
+                                                            "and pair the extension.")
+            if not self.bridge.arm(code, what, date, parts):
+                return messagebox.showinfo(APP_NAME, "There's nothing in this document to send yet.")
+            self.set_status(f"{code}: {what.lower()} is ready for the browser for 2 minutes — in TheraNest, click the "
+                            "Session Scribe button, then Fill.")
+
+        def _bridge_event(self, kind, info):
+            if kind == "filled":
+                n = info.get("boxes") or 0
+                self.set_status(f"{info.get('code') or ''}: {(info.get('what') or 'document').lower()} filled into "
+                                f"{n} TheraNest box{'es' if n != 1 else ''} — check it there before you save.")
+
+        def browser_button(self, parent, code, what, date, get_parts):
+            """'Send to browser' for a document (shown only when Fill TheraNest from Chrome is on)."""
+            if not cfg.get("browser_fill"):
+                return None
+            return ttk.Button(parent, text="⇢  Send to browser",
+                              command=lambda: self.send_to_browser(code, what, date, get_parts()))
+
+        @staticmethod
+        def note_parts(note, overview=""):
+            """A note's parts, by the names the extension's boxes use."""
+            para, used, planned, risk = note_sections(note)
+            return {"paragraph": para, "used": used, "planned": planned, "risk": risk, "note": note or "",
+                    "overview": overview or ""}
 
         # ----------------------------------------------------- navigation
         def show(self, builder, is_home=False, home_key=None):
@@ -17820,6 +18054,11 @@ def run_gui():
             set_text(t, plan["text"])
             bar.add(ttk.Button(bar, text="Copy plan for TheraNest", style="Accent.TButton",
                                command=lambda: self.copy(plan_for_ehr(plan["text"]), "Treatment plan")))
+            bb = self.browser_button(bar, client.get("code", ""), "Treatment plan",
+                                     fmt_date(plan.get("created", "")[:10]),
+                                     lambda: {"plan": plan_for_ehr(plan["text"])})
+            if bb is not None:
+                bar.add(bb)
             edit_btn = bar.add(ttk.Button(bar, text="Edit"))
             goals = plan_goals(plan["text"])
             items = []
@@ -17985,6 +18224,13 @@ def run_gui():
                 bar.add = lambda w, **k: (w.pack(side="left", padx=(0, px(8))), w)[1]     # (tests look for .add)
                 bar.add(ttk.Button(bar, text=f"Copy {label.split(' (')[0].lower()}", style="Accent.TButton",
                                    command=lambda: self.copy(d.get(key, ""), label)))
+                if key in ("note", "overview"):
+                    # the note and its overview go together: TheraNest has a box for each
+                    bb = self.browser_button(bar, client.get("code", ""), doc_labels(d.get("meta", {}))[0]
+                                             if d.get("meta", {}).get("source") != "imported" else label,
+                                             fmt_date(day), lambda: self.note_parts(d.get("note", ""), d.get("overview", "")))
+                    if bb is not None:
+                        bar.add(bb)
                 bar.add(ttk.Button(bar, text="Edit", command=lambda: self.start_wizard(client, sid, d)))
                 if key == "note" and d["meta"].get("source") == "imported":
                     bar.add(ttk.Button(bar, text="📁  Move to Documents…",
@@ -24340,6 +24586,10 @@ def run_gui():
                 nav.add(self.note_copy_menu(nav, lambda: get_text(note)))
             nav.add(ttk.Button(nav, text=f"Copy {labels[1].lower()}",
                                command=lambda: self.copy(get_text(ov), labels[1])))
+            bb = self.browser_button(nav, w["client"].get("code", ""), labels[0], fmt_date(w.get("date") or ""),
+                                     lambda: self.note_parts(get_text(note), get_text(ov)))
+            if bb is not None:
+                nav.add(bb)
             nav.add(ttk.Button(nav, text="Save session ✓", style="Accent.TButton", command=self.save_wizard),
                     gap=px(24))
             if self.page_owns_task():          # drafts are being (re)written right now
@@ -26975,6 +27225,78 @@ def run_gui():
                 hw_show()
                 win._hello = {"on": hw_on, "off": hw_off, "info": hw_info}
 
+            # ---- Fill TheraNest from Chrome (the extension in browser-extension/), per computer
+            bf = ttk.LabelFrame(outer, text="Fill TheraNest from Chrome", padding=px(10))
+            bf.pack(fill="x", pady=(px(10), 0))
+            ttk.Label(bf, text="The Session Scribe Chrome extension fills TheraNest's boxes from a note or plan when you "
+                               "click “⇢ Send to browser” on it. It talks only to Session Scribe on this computer — "
+                               "nothing goes anywhere else, and TheraNest gets the text as if you'd typed it. A document "
+                               "is offered for 2 minutes, one at a time, never while Session Scribe is locked, and only "
+                               "to the extension you paired.",
+                      style="Muted.TLabel", wraplength=px(760), justify="left").pack(anchor="w")
+            bf_var = tk.BooleanVar(value=bool(cfg.get("browser_fill")))
+            ttk.Checkbutton(bf, text="Let the extension fill TheraNest", variable=bf_var).pack(anchor="w", pady=(px(6), 0))
+            bf_info = ttk.Label(bf, text="", wraplength=px(760), justify="left")
+            bf_info.pack(anchor="w", pady=(px(6), 0))
+            bf_code = ttk.Entry(bf, width=52)
+            bf_row = Flow(bf, gap=px(8))
+            bf_row.pack(fill="x", pady=(px(6), 0))
+            bf_new = bf_row.add(ttk.Button(bf_row, text="New pairing code"))
+            bf_copy = bf_row.add(ttk.Button(bf_row, text="Copy code"))
+            ext_dir = os.path.join(APP_DIR, "browser-extension")
+            if os.path.isdir(ext_dir):              # a copy next to the program (the source folder)
+                bf_row.add(ttk.Button(bf_row, text="📁  Extension folder…", command=lambda: (
+                    open_path(ext_dir),
+                    bf_info.config(text="To add it to Chrome (once): open chrome://extensions, turn on Developer "
+                                        "mode, click Load unpacked and choose this browser-extension folder. Then "
+                                        "pin it, click it, and paste a pairing code."))))
+            ttk.Label(bf, text="The extension is a separate download (Session-Scribe-extension.zip): unzip it, then in "
+                               "Chrome open chrome://extensions, turn on Developer mode, click Load unpacked and "
+                               "choose the unzipped folder.",
+                      style="Caption.TLabel", wraplength=px(760), justify="left").pack(anchor="w", pady=(px(6), 0))
+
+            def bf_show(note=None):
+                on, paired = bool(cfg.get("browser_fill")), bool(cfg.get("browser_fill_hash"))
+                bf_info.config(text=note or ("Off on this computer." if not on else
+                                             "On — the extension is paired." if paired else
+                                             "On, but not paired yet: make a pairing code and paste it into the extension."))
+                bf_row.show(bf_new, on)
+                bf_row.show(bf_copy, on and bool(bf_code.get()))
+                if not (on and bf_code.get()):
+                    bf_code.pack_forget()
+
+            def bf_toggle(*_):
+                cfg["browser_fill"] = bool(bf_var.get())
+                save_config(cfg)
+                if cfg["browser_fill"]:
+                    bf_show(self.bridge_start() or None)
+                else:
+                    self.bridge_stop()
+                    bf_code.delete(0, "end")
+                    bf_show()
+
+            def bf_make():
+                if cfg.get("browser_fill_hash") and not messagebox.askyesno(
+                        APP_NAME, "Make a new pairing code? The extension stops working until you paste the new "
+                                  "code into it.", parent=win):
+                    return
+                code, h = bridge_new_code(int(os.environ.get("SS_BRIDGE_PORT") or BRIDGE_PORT))
+                cfg["browser_fill_hash"] = h
+                save_config(cfg)
+                err = self.bridge_start()
+                bf_code.config(state="normal")
+                bf_code.delete(0, "end")
+                bf_code.insert(0, code)
+                bf_code.config(state="readonly")
+                bf_code.pack(anchor="w", pady=(px(6), 0), before=bf_row)
+                bf_show(err or "Paste this code into the extension (click it in Chrome). It's shown only now — "
+                               "Session Scribe keeps just a fingerprint of it.")
+            bf_var.trace_add("write", bf_toggle)
+            bf_new.config(command=bf_make)
+            bf_copy.config(command=lambda: self.copy(bf_code.get(), "Pairing code", "the extension"))
+            bf_show()
+            win._browser_fill = {"var": bf_var, "new": bf_make, "code": bf_code, "info": bf_info}     # (for tests)
+
             # ---- document types for Write ▸ Import document
             dt = ttk.LabelFrame(outer, text="Document types (for Write ▸ Import document)", padding=px(10))
             dt.pack(fill="x", pady=(px(10), 0))
@@ -28096,6 +28418,8 @@ def run_gui():
                 return
             self.locked = True
             self.clear_clipboard()
+            if getattr(self, "bridge", None) is not None:
+                self.bridge.disarm()                  # a document sent to the browser is taken back
             vault.save_local_index()
             vault.forget_plaintext()                  # nothing decrypted stays in memory while locked
             if self._alive(getattr(self, "_toast", None)):

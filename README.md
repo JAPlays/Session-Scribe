@@ -43,10 +43,47 @@ at the top of the file. Every build is a commit in this repository, so the histo
   today's sessions, and ask the patient AI.
 - **Two computers.** Computers that share the data folder keep each other on the newest build. The
   newer program is published to the data folder encrypted with the vault password.
+<<<<<<< Updated upstream
   **Transcribe together** (Settings → Folders & sync) splits a long recording between both computers
   when that's quicker. Each computer takes a share that suits its learned speed. They overlap by a
   minute in the middle, where the two transcripts are joined and the speakers are matched up. If the
   other computer doesn't start or goes quiet, this one does the rest itself.
+=======
+- **Fill TheraNest from Chrome.** An optional Chrome extension (`browser-extension/`) fills TheraNest's
+  boxes from a note or treatment plan, in place of copy and paste. See below.
+
+## Fill TheraNest from Chrome
+
+The extension talks only to Session Scribe on the same computer (`127.0.0.1`), so no patient text goes
+anywhere new. TheraNest gets it the same way as if you'd typed it.
+
+- **A separate download.** The extension isn't in the app's installer. `installer/build-extension.ps1`
+  packages `browser-extension/` as `dist/Session-Scribe-extension-<version>.zip`.
+- **Set up (once per computer).** Unzip the extension where it can stay. In Chrome, open
+  `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the unzipped
+  folder, then pin the extension. In Session Scribe: **Settings ▸ Fill TheraNest from Chrome**, tick
+  **Let the extension fill TheraNest**, click **New pairing code**, and paste the code into the extension.
+- **TheraNest's progress note boxes.** Session Focus (the note's paragraph), Therapeutic Intervention,
+  Planned Intervention and Risk Assessment are found by their names. Progress notes now end with a
+  **Risk Assessment:** section for that box. It documents only what the recording shows, and says
+  `[VERIFY: risk assessment not captured in recording]` when risk wasn't discussed. If a box isn't
+  found, right-click it ▸ **Session Scribe: this box gets…** and pick what goes there. That's
+  remembered for that kind of page, for every patient.
+- **Fill.** On a note or plan in Session Scribe, click **⇢ Send to browser**. In TheraNest, click the
+  extension and **Fill &lt;code&gt;'s progress note here**. The button names the patient, so you can check you're
+  on the right record. Then check the text in TheraNest before saving.
+
+What keeps it safe:
+- A document is offered only after you click **Send to browser**, one at a time, for 2 minutes.
+  Locking Session Scribe takes it back, and nothing is handed over while it's locked.
+- Every request needs the pairing code's secret. Session Scribe keeps only its hash, and the
+  extension keeps the code in Chrome's local storage. Five wrong secrets in a minute shut the door
+  for a minute.
+- Web pages can't reach it: it sends no CORS headers, refuses web origins and preflights, and checks
+  the `Host` header against DNS rebinding.
+- The extension stores only where the boxes are, never patient text.
+- Turning it off in Settings stops it listening.
+>>>>>>> Stashed changes
 
 ## Folders
 
@@ -98,9 +135,17 @@ python tests/test_refresh_one.py
 python tests/test_builtin_ai.py     # installer builds: built-in AI, hardware fitting (fake llama-server)
 python tests/test_touch_and_map.py  # finger scrolling, session maps from transcript timestamps, Themes labels
 python tests/test_names.py          # patient names for the AI: on by default, hidden per patient or for all
+<<<<<<< Updated upstream
 python tests/test_split_transcribe.py  # one recording on two computers: the split, the join, the fallback
 python tests/test_split_worker.py      # ...the helping computer's side
+=======
+python tests/test_browser_fill.py   # Fill TheraNest from Chrome: pairing, who gets in, Send to browser
+>>>>>>> Stashed changes
 ```
+
+`tests/extension_test.html` checks the extension's teach-and-fill script in a browser. Serve the
+program folder on 127.0.0.1 (`python -m http.server 47900 --bind 127.0.0.1`) and open
+`http://localhost:47900/tests/extension_test.html`. The page title turns to PASSED or FAILED.
 
 Each test opens the app window briefly and prints `N/N checks passed`. On Linux, run them under
 `xvfb-run -a`. Screenshots are only saved when ImageMagick's `import` is available.
