@@ -32,7 +32,7 @@ import platform
 import sys
 
 APP_NAME = "Session Scribe"
-APP_BUILD = "2026.12.16.1"   # raised with every new version; computers sharing a data folder update to the newest
+APP_BUILD = "2026.12.18.1"   # raised with every new version; computers sharing a data folder update to the newest
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -9301,28 +9301,6 @@ def list_models(cfg, timeout=30):
         return [m["name"] for m in model_files()]
     data = _http_json(cfg["lmstudio_url"].rstrip("/") + "/models", timeout=timeout)
     return [m.get("id") for m in data.get("data", []) if m.get("id")]
-
-
-def lmstudio_model_names(url, timeout=3):
-    """The AI models LM Studio has on this computer (every downloaded chat model, loaded or not), for the
-    model pickers in Settings. Older LM Studio versions only list the loaded ones. [] if it isn't running."""
-    base = (url or "").strip().rstrip("/")
-    if not base:
-        return []
-    root = base[:-3] if base.endswith("/v1") else base
-    try:
-        models = _http_json(root + "/api/v1/models", timeout=timeout).get("models") or []
-        names = [m.get("key") for m in models if m.get("key") and m.get("type", "llm") == "llm"]
-        if names:
-            return sorted(set(names), key=str.lower)
-    except Exception:
-        pass
-    try:
-        data = _http_json(base + "/models", timeout=timeout).get("data") or []
-    except Exception:
-        return []
-    return sorted({m.get("id") for m in data if m.get("id") and "embed" not in m.get("id").lower()},
-                  key=str.lower)
 
 
 _LM_LOADED = {"key": None, "at": 0.0}
@@ -24670,11 +24648,22 @@ def run_gui():
             def fill_hosts():
                 R = self._rem()
                 run_ids.clear()
-                run_ids.update(self.run_on_choices())
+                run_ids.update(self.run_on_choices(both=True))
                 tgt = cfg.get("remote_target") or ""
                 run_cb.config(values=list(run_ids))
                 run_var.set(next((k for k, v in run_ids.items() if v == tgt), next(iter(run_ids))))
-                h = next((h for h in R["hosts"] if h["id"] == tgt), None)
+                both = tgt.startswith("both:")
+                hid = tgt[5:] if both else tgt
+                h = next((h for h in R["hosts"] if h["id"] == hid), None)
+                if both:
+                    ok = bool(h and h.get("online") and h.get("accepting") and h.get("can_transcribe"))
+                    run_info.config(text=("Each computer takes the next recording as soon as it's free, so the "
+                                          "queue finishes sooner. " + (self.remote_ready_text(h) if h else
+                                                                       "Your other computer hasn't been seen yet")
+                                          + " · its recordings go encrypted through your synced data folder."),
+                                    style="Good.TLabel" if ok else "Warn.TLabel")
+                    start_btn.config(text="▶  Start on both computers")
+                    return
                 if not tgt:
                     run_info.config(text=("Your other computer can do the work instead — choose it here."
                                           if R["hosts"] else self.not_seen_text()), style="Muted.TLabel")
@@ -25108,7 +25097,24 @@ def run_gui():
                 return messagebox.showinfo(APP_NAME, f"Can't find {os.path.basename(gone[0]['path'])} anymore. "
                                                      "Remove it from the queue or put it back.", parent=win)
             target = cfg.get("remote_target") or ""
-            if target:
+            split = None
+            if target.startswith("both:"):
+                hid = target[5:]
+                host = next((h for h in self._rem()["hosts"] if h["id"] == hid), None)
+                name = (host or {}).get("computer") or self._host_name(hid)
+                usable = bool(host and host.get("online") and host.get("accepting") and host.get("can_transcribe"))
+                if not engine_installed():               # this computer can't do its share: all go there
+                    return self.remote_start(todo, hid, host, win)
+                if not usable:
+                    why = ("doesn't have Session Scribe open" if not (host and host.get("online")) else
+                           "can't transcribe yet" if not host.get("can_transcribe") else
+                           "isn't accepting recordings")
+                    if not messagebox.askyesno(APP_NAME, f"{name} {why} right now, so it can't share the work. "
+                                                         "Run the whole queue on this computer instead?", parent=win):
+                        return
+                elif len(todo) > 1:
+                    split = {"host": hid, "name": name}
+            elif target:
                 host = next((h for h in self._rem()["hosts"] if h["id"] == target), None)
                 return self.remote_start(todo, target, host, win)
             if not engine_installed():
@@ -25126,12 +25132,17 @@ def run_gui():
                 it["status"], it["error"] = "waiting", ""
                 it["write"] = Q["write"]
             Q["running"], Q["stop"], Q["auto"] = True, False, False
+            Q["split"] = split
             self.stay_awake(True)
             self.queue_refresh()
+            if split:
+                self.set_status(f"Sharing {len(todo)} recordings between this computer and {split['name']} — "
+                                "each takes the next one as soon as it's free.")
             self.queue_next()
+            self.split_feed()
 
         def queue_stop(self):
-            self._q()["stop"] = True
+            self._q()["stop"] = True                       # (also: no more are handed to the other computer)
             self.queue_refresh()
 
         def queue_halt(self):
@@ -25152,6 +25163,14 @@ def run_gui():
 
         def queue_finish(self, why=""):
             Q = self._q()
+            sp = Q.get("split")
+            if sp and not why:
+                away = sum(1 for it in Q["items"] if it.get("remote_to") == sp["host"]
+                           and it["status"] not in REMOTE_FINAL)
+                if away:
+                    why = (f"This computer's share is done — {away} still being processed on {sp['name']}. "
+                           "You'll be notified as each one is done.")
+            Q["split"] = None
             Q["running"], Q["stop"], Q["auto"] = False, False, False
             self.stay_awake(False)
             ok = sum(1 for it in Q["items"] if it["status"] in ("done", "transcribed"))
@@ -25263,6 +25282,13 @@ def run_gui():
                               and not it.get("remote_to")                      # sent elsewhere: not ours to run
                               and (not Q.get("auto") or it.get("remote_from"))),  # auto-run: only handed-over jobs
                              key=self.queue_order_key())          # top to bottom, as the list shows
+            if Q.get("split"):
+                runnable = [it for it in waiting if not self.split_blocked(it)]
+                if not runnable and waiting:               # next ones wait for an earlier session of the
+                    return root.after(5000, self.queue_next)   # same patient, being done on the other computer
+                waiting = runnable
+                if not waiting and self.split_take_back():  # the other computer hadn't started one: do it here
+                    return root.after(100, self.queue_next)
             if not waiting:
                 return self.queue_finish()
             if self.busy or self.paused_task:              # busy, or a recording is paused: try again shortly
@@ -25429,16 +25455,24 @@ def run_gui():
             h = next((h for h in self._rem()["hosts"] if h["id"] == hid), None)
             return (h or {}).get("computer") or (hid or "").rsplit("-", 1)[0] or "the other computer"
 
-        def run_on_choices(self):
-            """{label: computer id} for 'Process on' menus — this computer ('' ) first, then the others."""
+        def run_on_choices(self, both=False):
+            """{label: computer id} for 'Process on' menus — this computer ('' ) first, then the others.
+            both=True (the recording queue) adds 'Both computers' for each other computer: value
+            'both:<id>', meaning the queue is shared out one recording at a time."""
             R = self._rem()
             me = platform.node() or "This computer"
             ch = {f"{me} (this computer)": ""}
             for h in R["hosts"]:
                 ch[f"{h.get('computer', h['id'])} (your other computer)"] = h["id"]
             tgt = cfg.get("remote_target") or ""
-            if tgt and tgt not in ch.values():
+            if tgt and not tgt.startswith("both:") and tgt not in ch.values():
                 ch[f"{self._host_name(tgt)} (your other computer)"] = tgt
+            if both:
+                ids = [h["id"] for h in R["hosts"]]
+                if tgt.startswith("both:") and tgt[5:] not in ids:
+                    ids.append(tgt[5:])
+                for hid in ids:
+                    ch[f"Both computers — share the work with {self._host_name(hid)}"] = "both:" + hid
             return ch
 
         def computers_not_seen(self):
@@ -25690,6 +25724,8 @@ def run_gui():
             changed = 0
             for jid, (st, arrived) in res["status"].items():
                 changed = max(changed, self._remote_progress(jid, st, arrived) or 0)
+            if changed and self.split_feed():
+                changed = 2
             # a recording being worked on elsewhere: its elapsed time / "gone quiet" note changes even
             # when the worker has nothing new to say, so keep its row and the status line current
             act = next((it for it in self._q()["items"] if it.get("remote_to")
@@ -25749,27 +25785,84 @@ def run_gui():
             return out
 
         # ---- sender side
-        def remote_start(self, todo, target, host, win, write=None):
-            """Send recordings to the other computer. Returns True if they're on their way."""
-            name = (host or {}).get("computer") or self._host_name(target)
-            if host is None or not host.get("online"):
-                if not messagebox.askyesno(APP_NAME, f"{name} doesn't seem to have Session Scribe open right now. "
-                                                     "Send anyway? It'll start as soon as Session Scribe is "
-                                                     "opened there.", parent=win):
-                    return False
-            elif not host.get("can_transcribe"):
-                messagebox.showinfo(APP_NAME, f"{name} can't transcribe yet — its speech engine isn't set "
-                                              "up. Open Settings on that computer first.", parent=win)
+        # ---- sharing the queue between two computers
+        SPLIT_AHEAD = 2           # recordings the other computer holds at once: one working, one ready next
+
+        def split_blocked(self, it):
+            """Sharing the queue: True while an earlier session of the same patient isn't finished yet,
+            on either computer. Each note builds on the ones before it, so a patient's sessions still
+            go in order — only different patients run side by side."""
+            Q = self._q()
+            key = self.queue_order_key()
+            k = key(it)
+            return any(x is not it and x.get("client_id") == it.get("client_id") and not x.get("remote_from")
+                       and x["status"] not in ("done", "transcribed", "failed", "cancelled") and key(x) < k
+                       for x in Q["items"])
+
+        def split_feed(self):
+            """Sharing the queue: hand the other computer recordings from the BOTTOM of the line (this
+            computer works from the top), keeping SPLIT_AHEAD there so it never waits on the sync.
+            Returns True if any were sent."""
+            Q = self._q()
+            sp = Q.get("split")
+            if not sp or not Q["running"] or Q["stop"]:
                 return False
-            elif not host.get("accepting"):
-                messagebox.showinfo(APP_NAME, f"{name} isn't accepting recordings. On that computer, "
-                                              "turn on “Run recordings sent from my other computer” in "
-                                              "Settings → Folders & sync.", parent=win)
+            hid = sp["host"]
+            host = next((h for h in self._rem()["hosts"] if h["id"] == hid), None)
+            if not (host and host.get("online") and host.get("accepting") and host.get("can_transcribe")):
+                return False                              # gone quiet: this computer just carries on alone
+            if sp.get("failed_there", 0) >= 2:
+                return False                              # it keeps failing there: stop sending it work
+            there = [it for it in Q["items"] if it.get("remote_to") == hid and it.get("split_sent")
+                     and it["status"] not in REMOTE_FINAL]
+            free = self.SPLIT_AHEAD - len(there)
+            if free <= 0:
                 return False
+            waiting = sorted((it for it in Q["items"] if it["status"] == "waiting" and not it.get("remote_to")
+                              and not it.get("remote_from") and not it.get("lines")
+                              and os.path.isfile(it.get("path") or "")),
+                             key=self.queue_order_key())
+            # never take the one this computer is about to start (the top of what it can run)
+            mine = [it for it in waiting if not self.split_blocked(it)]
+            mine_next = mine[:1] if not self.busy else []
+            waiting = [it for it in mine if it not in mine_next]
+            pool = waiting
+            send = list(reversed(pool))[:free]
+            if not send:
+                return False
+            for it in send:
+                it["split_sent"] = True
+            self._remote_send_items(send, hid, sp["name"], Q["write"])
+            return True
+
+        def split_take_back(self):
+            """This computer ran out of work while the other one still holds a recording it hasn't
+            started: call it off there and run it here. Returns True if one came back."""
+            Q = self._q()
+            sp = Q.get("split")
+            if not sp or Q["stop"]:
+                return False
+            ready = [it for it in Q["items"] if it.get("remote_to") == sp["host"] and it.get("split_sent")
+                     and it["status"] in ("sent", "rqueued") and os.path.isfile(it.get("path") or "")]
+            if not ready:
+                return False
+            old = sorted(ready, key=self.queue_order_key())[0]
+            self.remote_cancel_items([old])
+            Q["seq"] += 1
+            new = {k: old.get(k) for k in ("path", "audio_name", "client_id", "date", "number", "kind",
+                                            "observations", "write", "number_manual", "kind_manual",
+                                            "contact_method", "contact_with", "contact_who", "audio_secs")
+                   if old.get(k) is not None}
+            new.update(seq=old.get("seq", Q["seq"]), status="waiting", error="")
+            Q["items"][Q["items"].index(old)] = new
+            self.queue_refresh()
+            return True
+
+        def _remote_send_items(self, todo, target, name, write):
+            """Mark recordings as on their way to the other computer and send them (in the background)."""
             Q, me = self._q(), computer_id(cfg)
             for it in todo:
-                it.update(status="sending", error="", remote_to=target, remote_name=name,
-                          write=Q["write"] if write is None else write)
+                it.update(status="sending", error="", remote_to=target, remote_name=name, write=write)
             self.queue_refresh()
             rr = remote_root(cfg)
 
@@ -25788,6 +25881,26 @@ def run_gui():
                         msg = friendly_error(e)
                         self.msgs.put(("call", lambda it=it, msg=msg: self._remote_send_failed(it, msg)))
             threading.Thread(target=work, daemon=True).start()
+
+        def remote_start(self, todo, target, host, win, write=None):
+            """Send recordings to the other computer. Returns True if they're on their way."""
+            name = (host or {}).get("computer") or self._host_name(target)
+            if host is None or not host.get("online"):
+                if not messagebox.askyesno(APP_NAME, f"{name} doesn't seem to have Session Scribe open right now. "
+                                                     "Send anyway? It'll start as soon as Session Scribe is "
+                                                     "opened there.", parent=win):
+                    return False
+            elif not host.get("can_transcribe"):
+                messagebox.showinfo(APP_NAME, f"{name} can't transcribe yet — its speech engine isn't set "
+                                              "up. Open Settings on that computer first.", parent=win)
+                return False
+            elif not host.get("accepting"):
+                messagebox.showinfo(APP_NAME, f"{name} isn't accepting recordings. On that computer, "
+                                              "turn on “Run recordings sent from my other computer” in "
+                                              "Settings → Folders & sync.", parent=win)
+                return False
+            Q = self._q()
+            self._remote_send_items(todo, target, name, Q["write"] if write is None else write)
             self.set_status(f"Sending {len(todo)} recording(s) to {name} — encrypted, through your synced "
                             "data folder. You'll get a notification as each one is done.")
             return True
@@ -25798,7 +25911,14 @@ def run_gui():
             self.queue_refresh()
 
         def _remote_send_failed(self, it, msg):
-            it.update(status="failed", error="Couldn't send it: " + msg, remote_to=None)
+            Q = self._q()
+            if it.get("split_sent") and Q.get("split") and Q["running"]:
+                it.update(status="waiting", error="", remote_to=None, split_sent=False)   # do it here instead
+                Q["split"]["failed_there"] = Q["split"].get("failed_there", 0) + 1
+                if not self.busy:
+                    root.after(200, self.queue_next)
+            else:
+                it.update(status="failed", error="Couldn't send it: " + msg, remote_to=None)
             self.queue_refresh()
 
         def _remote_track(self, job):
@@ -25848,10 +25968,19 @@ def run_gui():
                     it["status"] = "syncing"
             elif stage == "failed":
                 why = re.sub(r"^\w+(Error|Exception):\s*", "", (st.get("error") or "failed").strip())
-                it.update(status="failed", error=f"On {it.get('remote_name')}: {why}", remote_to=None)
+                sp = self._q().get("split")
                 R["out"].pop(jid, None)
                 remote_cleanup(remote_root(cfg), jid)
-                self._remote_notify(it, failed=True)
+                if sp and self._q()["running"] and it.get("remote_to") == sp["host"] and os.path.isfile(it.get("path") or ""):
+                    # sharing the queue: run it here instead (the original recording is still on this computer)
+                    it.update(status="waiting", error="", remote_to=None, remote_job=None, split_sent=False,
+                              split_note=f"Couldn't be done on {it.get('remote_name')} ({why}) — running here")
+                    sp["failed_there"] = sp.get("failed_there", 0) + 1
+                    if not self.busy:
+                        root.after(200, self.queue_next)
+                else:
+                    it.update(status="failed", error=f"On {it.get('remote_name')}: {why}", remote_to=None)
+                    self._remote_notify(it, failed=True)
             elif stage == "cancelled":
                 R["out"].pop(jid, None)
                 remote_cleanup(remote_root(cfg), jid)
@@ -25872,6 +26001,8 @@ def run_gui():
                 self.open_client(self.client_id, select=self.view_select)
             self.maybe_mark_sync(force=True)
             self._remote_notify(it)
+            if self._q().get("split") and self._q()["running"] and not self.busy:
+                root.after(300, self.queue_next)
 
         def _remote_notify(self, it, failed=False):
             R = self._rem()
@@ -27163,28 +27294,14 @@ def run_gui():
                 show_fit()
                 pr(4, 0, "AI model (built in)", mf)
                 pr(4, 2, "This computer", hwf)
-                fcb = ttk.Combobox(pga, textvariable=sv["fast_model"], state="readonly",
-                                   values=[""] + [m["name"] for m in model_files()],
-                                   postcommand=lambda: fcb.config(values=[""] + [m["name"] for m in model_files()]))
-                pr(4, 4, "Fast model (Ask AI and checks)", fcb)
+                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Combobox(
+                    pga, textvariable=sv["fast_model"], values=[""] + [m["name"] for m in model_files()],
+                    state="readonly"))
             else:
                 show_fit = lambda: None
                 pr(4, 0, "LM Studio address", ttk.Entry(pga, textvariable=sv["lmstudio_url"]))
-                # drop-downs of the models LM Studio has on this computer, re-read each time one opens
-                # (you can still type a name, e.g. while LM Studio isn't running)
-                lm_boxes = []
-
-                def lm_fill():
-                    names = lmstudio_model_names(sv["lmstudio_url"].get(), timeout=2)
-                    for cb in lm_boxes:
-                        cur = cb.get().strip()
-                        cb.config(values=[""] + names + ([cur] if cur and cur not in names else []))
-                for key, label in (("model", "AI model (blank = loaded one)"),
-                                   ("fast_model", "Fast model (Ask AI and checks)")):
-                    cb = ttk.Combobox(pga, textvariable=sv[key], postcommand=lm_fill)
-                    lm_boxes.append(cb)
-                    pr(4, 2 if key == "model" else 4, label, cb)
-                lm_fill()
+                pr(4, 2, "AI model (blank = loaded one)", ttk.Entry(pga, textvariable=sv["model"]))
+                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Entry(pga, textvariable=sv["fast_model"]))
             pr(4, 6, None, ttk.Label(pga, text="Optional. A quicker model — e.g. openai/gpt-oss-20b — answers Ask AI "
                                                "questions and runs the risk, goal, follow-up and score checks and "
                                                "pre-session briefs; notes, case overviews, plans and summaries stay "
