@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Session Scribe</title>
+<style>
+  :root { --bg: #f4f6f3; --text: #1b2321; --muted: #56625d; --accent: #24645a; --edge: #aab4a8; --bad: #a3311f; }
+  body { margin: 0; width: 320px; background: var(--bg); color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+  main { padding: 14px 16px 16px; }
+  h1 { font: 600 16px Georgia, "Sitka Heading", serif; margin: 0 0 8px; }
+  p { margin: 6px 0; }
+  .muted { color: var(--muted); }
+  .bad { color: var(--bad); }
+  .ready { background: #fff; border: 1px solid #d6ddd4; border-radius: 6px; padding: 8px 10px; margin: 8px 0; }
+  button { font: inherit; padding: 6px 12px; border-radius: 4px; border: 1px solid var(--edge); background: #fff; cursor: pointer; }
+  button.accent { background: var(--accent); border-color: var(--accent); color: #fff; width: 100%; padding: 8px; }
+  button:disabled { opacity: .5; cursor: default; }
+  input { font: inherit; width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid var(--edge); border-radius: 4px; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  .links { margin-top: 12px; display: flex; gap: 12px; }
+  .links a { color: var(--muted); font-size: 12px; cursor: pointer; text-decoration: underline; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Session Scribe</h1>
+
+  <section id="pair" hidden>
+    <p>Pair with Session Scribe on this computer. In Session Scribe: <b>Settings ▸ Fill TheraNest from Chrome ▸ New pairing code</b>, then paste it here.</p>
+    <input id="code" placeholder="SS1-…" autocomplete="off" spellcheck="false">
+    <div class="row"><button id="pairBtn" class="accent">Pair</button></div>
+  </section>
+
+  <section id="main" hidden>
+    <p id="state" class="muted">Checking…</p>
+    <div id="ready" class="ready" hidden>
+      <div><b id="what"></b></div>
+      <div class="muted" id="when"></div>
+    </div>
+    <button id="fill" class="accent" hidden></button>
+    <p id="taught" class="muted"></p>
+    <div class="links">
+      <a id="forget">Forget this page's boxes</a>
+      <a id="unpair">Unpair</a>
+    </div>
+  </section>
+
+  <p id="msg"></p>
+</main>
+<script src="parts.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

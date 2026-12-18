@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Session Scribe — fill TheraNest",
+  "version": "1.0.0",
+  "description": "Fills TheraNest's boxes from a note you send from Session Scribe on this computer. Talks only to Session Scribe (127.0.0.1); keeps no patient text.",
+  "permissions": ["storage", "contextMenus", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Session Scribe" },
+  "content_scripts": [
+    {
+      "matches": ["https://*.theranest.com/*"],
+      "js": ["parts.js", "content.js"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "minimum_chrome_version": "110"
+}

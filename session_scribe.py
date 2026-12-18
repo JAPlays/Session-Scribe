@@ -32,7 +32,7 @@ import platform
 import sys
 
 APP_NAME = "Session Scribe"
-APP_BUILD = "2026.12.18.1"   # raised with every new version; computers sharing a data folder update to the newest
+APP_BUILD = "2026.12.18.2"   # raised with every new version; computers sharing a data folder update to the newest
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -237,9 +237,12 @@ DEFAULT_CONFIG = {
     "remote_notify": True,      # desktop notification when a recording sent elsewhere is done
     "computer_id": "",          # this computer's id for handoffs (made once, kept locally)
     "remote_target": "",        # the queue's last "Run on" choice
+    "split_share": True,        # share each recording's transcription with the other computer when that's quicker
     "phone_relay": False,       # this computer answers the phone (questions, queue) and keeps its patient list current
     "phone_page_url": "",       # where the phone page is put (e.g. https://name.github.io/scribe/)
     "phone_client_id": "",      # the Google sign-in client ID baked into the phone page (public by design)
+    "browser_fill": False,      # the Chrome extension can fill TheraNest from a document you send it (this computer)
+    "browser_fill_hash": "",    # …the hash of its pairing code's secret (the secret itself is never kept)
 }
 WHISPER_MODELS = ["large-v3-turbo", "large-v3", "medium.en", "small.en"]
 ROLES = ["Clinician", "Patient", "Parent/Guardian", "Other"]
@@ -494,7 +497,7 @@ with [VERIFY].
 - Everything you write is a DRAFT the clinician will review, edit, and sign."""
 
 DEFAULT_NOTE_TEMPLATE = """Write the progress note for this session in the agency's progress-note \
-style: the narrative paragraph, then two short lists below it.
+style: the narrative paragraph (the Session Focus), then two short lists and a risk assessment below it.
 
 The narrative paragraph (the agency's style):
 - ONE narrative paragraph of about 4-7 sentences (roughly 70-150 words). No headings or bullet \
@@ -514,13 +517,11 @@ is provided below.
 - Name an approach consistent with the clinician's orientation ({orientation}) only when the \
 session supports it; if the approach used is unclear, write [VERIFY: approach].
 - If the patient late-cancelled or did not show, write only a brief statement documenting that.
-- If ANY safety concern came up (suicidal ideation, self-harm, homicidal ideation, abuse), add \
-one factual sentence documenting it and how it was addressed. If none came up, do not add a \
-safety statement.
+- Safety concerns go in the Risk Assessment section below, not in the paragraph.
 - Where it fits naturally, connect to the previous session or treatment goals in a short clause.
 
-Then, after one blank line, these two sections, exactly in this form (plain text, one item per line, \
-each line starting with "- "):
+Then, after one blank line, these three sections, exactly in this form (plain text; in the two lists \
+one item per line, each line starting with "- "):
 
 Therapeutic Interventions Used:
 - [intervention]
@@ -529,6 +530,18 @@ Therapeutic Interventions Used:
 Planned Interventions (For future sessions):
 - [intervention]
 - [intervention]
+
+Risk Assessment:
+[1-3 factual sentences]
+
+Rules for the Risk Assessment:
+- Document only what the transcript shows. If suicidal ideation, self-harm, homicidal ideation, \
+abuse or neglect, or another safety concern came up: what was said (in brief), what the counselor \
+asked or did (screening questions, safety planning, consultation), and the patient's response.
+- Write that the patient denied SI/HI (or any other risk) ONLY if the transcript shows the counselor \
+asking and the patient denying it.
+- If risk wasn't discussed in the recording, write exactly: "[VERIFY: risk assessment not captured \
+in recording]". Never write "No risk" or "denied" without the transcript showing it.
 
 Rules for the two lists:
 - Use the agency manual's intervention terms (its keywords for the therapeutic intervention \
@@ -545,8 +558,9 @@ would do, continue or assign next time (homework included). Then interventions t
 this session's themes and the treatment plan's goals and interventions (when provided), consistent \
 with the clinician's orientation ({orientation}). Don't plan anything the session or plan doesn't \
 support.
-- The manual's example notes show only the paragraph; still add both lists after it.
-- Late cancel / no-show: write only the brief statement, with no lists.
+- The manual's example notes show only the paragraph; still add both lists and the Risk Assessment \
+after it.
+- Late cancel / no-show: write only the brief statement, with no lists and no Risk Assessment.
 
 Session details
 Patient code: {client_code}
@@ -934,6 +948,7 @@ OLD_TEMPLATE_HASHES = {
     "1b5b48d2628a4cc14491b1191c04bffb1b65eb7c6eb2621ef4bfa45cfb9bcc3b",   # v2 overview
     "298ba9a3e976f5131273e0a49f63233342b76fca6c5d1f92a5e07a8362f07aa5",   # v2 case overview
     "f08f9585b19702cdfad094aabc9701b37ea0826cab44183b26c135105f92b825",   # v3 note (before the interventions sections)
+    "03e2bfe286b1305013107d28f5a63b883ec9cf999e0d0b7320d4c3ba5cc896d7",   # v4 note (before the Risk Assessment section)
     "7e3dd7332eff7b3dd71c4cfaaccddca9abf0691d1498afc76d3916bfd5adb382",   # parent-only contact note
     "3a40a09b7be08e52b27c4f8790bbc160e185bdd4045220b81b4787a429074940",   # parent-only contact summary
 }
@@ -3442,7 +3457,7 @@ REMOTE_CHUNK = 4 << 20
 REMOTE_POLL_MS = 15_000              # how often each side checks the handoff folder
 REMOTE_FAST_MS = 6_000               # ...and how often while a handoff is actually in flight
 REMOTE_BEAT_SECS = 60                # how often "I'm open" is refreshed
-REMOTE_FINAL = ("done", "transcribed", "failed", "cancelled")
+REMOTE_FINAL = ("done", "transcribed", "failed", "cancelled", "partdone")
 REMOTE_CALLOFF_SECS = 2 * 3600       # a called-off job the other computer never confirms is tidied after this
 
 
@@ -3701,10 +3716,309 @@ def remote_drop_audio(root, jid):
 def remote_cleanup(root, jid):
     """Remove every trace of a finished job from the handoff folder."""
     for kind, name in (("jobs", jid + ".job"), ("jobs", jid + ".audio"), ("status", jid + ".st"),
-                       ("cancel", jid)):
+                       ("cancel", jid), ("results", jid + ".res")):
         p = os.path.join(root, kind, name)
         if os.path.exists(p):
             _quiet(os.remove, p)
+
+
+# ---- one recording, two computers: each transcribes part of it at the same time --------------
+# The computer you start on keeps the beginning and hands the rest (as a "part" job, through the same
+# encrypted handoff folder) to the other computer. Both parts share SPLIT_OVERLAP seconds of audio in
+# the middle: that's where the two transcripts are joined, and where the speakers each computer found
+# are matched up (who was talking in the shared stretch), with each speaker's voiceprint as a backup.
+#   remote/results/<id>.res        the part's transcript (encrypted), written by the computer that did it
+SPLIT_OVERLAP = 60.0                 # seconds both computers transcribe, around the cut
+SPLIT_MIN_PART = 5 * 60              # a part shorter than this isn't worth sending
+SPLIT_MIN_SAVING = 90                # ...nor is a split that saves less time than this (seconds)
+SPLIT_START_WAIT = 10 * 60           # the other computer hasn't started its part by then: do it here
+SPLIT_QUIET = 6 * 60                 # ...or has said nothing for this long while working on it
+_SPLIT_ACTIVE = set()                # part jobs this computer is waiting on right now
+
+
+def _iso_secs(s):
+    """Seconds since the epoch for an ISO time written by datetime.isoformat (0 if unreadable)."""
+    try:
+        return datetime.fromisoformat(str(s)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def tx_speed(model, device=None):
+    """This computer's transcription speed, for splitting a recording with another computer:
+    {"fixed": seconds whatever the length, "per_min": seconds per minute of audio, "device"}."""
+    t = timing_tx(model)
+    dev = device or t.get("last_device") or "cpu"
+    p = t.get(dev) or TX_DEFAULTS["cpu"]
+    return {"fixed": round(p["load"] + p["spk_load"], 1),
+            "per_min": round(sum(p[k] for k in TX_PER_MIN), 2), "device": dev, "n": p.get("n", 0)}
+
+
+def split_plan(duration, mine, theirs, sync_secs=60.0):
+    """Where to cut a recording of `duration` seconds so both computers finish at about the same time.
+    mine/theirs: tx_speed() of this computer / the other one. Returns {"cut", "mine", "theirs", "alone",
+    "together"} (seconds), or None when splitting wouldn't save enough time to be worth it."""
+    try:
+        lf, lr = float(mine["fixed"]), float(mine["per_min"]) / 60
+        hf, hr = float(theirs["fixed"]) + sync_secs, float(theirs["per_min"]) / 60
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not duration or lr <= 0 or hr <= 0:
+        return None
+    half = SPLIT_OVERLAP / 2
+    # lf + lr * (cut + half) == hf + hr * (duration - cut + half)
+    cut = (hf - lf + hr * (duration + half) - lr * half) / (lr + hr)
+    if cut < SPLIT_MIN_PART or duration - cut < SPLIT_MIN_PART:
+        return None
+    alone = lf + lr * duration
+    together = max(lf + lr * (cut + half), hf + hr * (duration - cut + half))
+    if alone - together < SPLIT_MIN_SAVING:
+        return None
+    return {"cut": round(cut, 1), "mine": round(lf + lr * (cut + half)), "theirs": round(hf + hr * (duration - cut + half)),
+            "alone": round(alone), "together": round(together)}
+
+
+def split_sync_secs(audio_path):
+    """A rough allowance for the recording to sync over to the other computer and the result back."""
+    try:
+        mb = os.path.getsize(audio_path) / 1e6
+    except OSError:
+        mb = 50.0
+    return 45.0 + mb / 2.0
+
+
+def remote_send_part(vault, root, me, host, audio_path, clip, cfg):
+    """Hand the other computer one part of a recording to transcribe (no patient details go with it)."""
+    job = {"id": uuid.uuid4().hex, "part": True, "from": me, "from_name": platform.node() or "the other computer",
+           "to": host["id"], "created": datetime.now().isoformat(timespec="seconds"),
+           "clip": [round(float(clip[0]), 3), round(float(clip[1]), 3)],
+           "language": cfg.get("language") or "", "min_speakers": cfg.get("min_speakers"),
+           "max_speakers": cfg.get("max_speakers")}
+    return remote_send(vault, root, job, audio_path)
+
+
+def remote_part_result(vault, root, jid):
+    """The finished part's transcript, once it has synced here (None until then)."""
+    try:
+        with open(os.path.join(root, "results", jid + ".res"), "rb") as f:
+            return json.loads(vault.fernet.decrypt(f.read()).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def remote_write_part(vault, root, jid, res):
+    vault._atomic_write(_rpath(root, "results", jid + ".res"),
+                        vault.fernet.encrypt(json.dumps(res).encode("utf-8")))
+
+
+def _split_words(segs):
+    """(time, speaker, seconds) for every timed word in a transcript."""
+    out = []
+    for s in segs or []:
+        for w in s.get("words") or []:
+            if w.get("start") is not None and w.get("speaker"):
+                st = float(w["start"])
+                out.append((st, str(w["speaker"]), max(0.05, float(w.get("end") or st) - st)))
+        if not s.get("words") and s.get("start") is not None and s.get("speaker"):
+            out.append((float(s["start"]), str(s["speaker"]), max(0.05, float(s.get("end") or 0) - float(s["start"]))))
+    return out
+
+
+def _cosine(a, b):
+    try:
+        num = sum(x * y for x, y in zip(a, b))
+        den = (sum(x * x for x in a) ** 0.5) * (sum(y * y for y in b) ** 0.5)
+        return num / den if den else 0.0
+    except TypeError:
+        return 0.0
+
+
+def split_speaker_map(a_segs, b_segs, lo, hi, a_voices=None, b_voices=None):
+    """{speaker in part B: the same person's label in part A}. First by who was talking in the stretch
+    both parts transcribed (lo..hi seconds), then by voiceprint, then — two people, one left on each
+    side — by elimination. A voice that can't be matched keeps a label of its own."""
+    a_w = [w for w in _split_words(a_segs) if lo <= w[0] <= hi]
+    b_w = [w for w in _split_words(b_segs) if lo <= w[0] <= hi]
+    votes = {}
+    j = 0
+    for t, sa, d in a_w:                       # each word in A, against B's word at the same moment
+        while j + 1 < len(b_w) and abs(b_w[j + 1][0] - t) <= abs(b_w[j][0] - t):
+            j += 1
+        if b_w and abs(b_w[j][0] - t) <= 0.6:
+            key = (b_w[j][1], sa)
+            votes[key] = votes.get(key, 0.0) + d
+    mapping, used = {}, set()
+    for (sb, sa), v in sorted(votes.items(), key=lambda kv: -kv[1]):
+        if sb not in mapping and sa not in used and v >= 1.0:
+            mapping[sb] = sa
+            used.add(sa)
+    a_spk = sorted({w[1] for w in _split_words(a_segs)})
+    b_spk = sorted({w[1] for w in _split_words(b_segs)})
+    if a_voices and b_voices:
+        pairs = sorted(((_cosine(b_voices[sb], a_voices[sa]), sb, sa) for sb in b_spk if sb in b_voices
+                        for sa in a_spk if sa in a_voices), reverse=True)
+        for sim, sb, sa in pairs:
+            if sim >= 0.5 and sb not in mapping and sa not in used:
+                mapping[sb] = sa
+                used.add(sa)
+    left_b = [sb for sb in b_spk if sb not in mapping]
+    left_a = [sa for sa in a_spk if sa not in used]
+    if len(left_b) == 1 and len(left_a) == 1:
+        mapping[left_b[0]] = left_a[0]
+        left_b = []
+    for i, sb in enumerate(left_b):
+        mapping[sb] = f"SPEAKER_B{i}"
+    return mapping
+
+
+def split_join(a_segs, b_segs, cut, a_voices=None, b_voices=None):
+    """One transcript from two parts that overlap around `cut`: part A up to a pause near the cut,
+    part B from there on, with B's speakers renamed to match A's."""
+    half = SPLIT_OVERLAP / 2
+    lo, hi = cut - half + 3, cut + half - 3                 # away from the edges, where words get cut off
+    a_w = sorted(w[0] for w in _split_words(a_segs) if lo <= w[0] <= hi)
+    join, gap = cut, -1.0
+    for x, y in zip(a_w, a_w[1:]):                           # the longest pause near the cut
+        if y - x > gap and abs((x + y) / 2 - cut) <= half - 5:
+            join, gap = (x + y) / 2, y - x
+    mapping = split_speaker_map(a_segs, b_segs, lo, hi, a_voices, b_voices)
+
+    def side(t, s_start):                 # True = this belongs to part A (before the join)
+        return float(t if t is not None else (s_start or 0)) < join
+
+    def keep(segs, before, rename=None):
+        out = []
+        for s in segs or []:
+            ws = s.get("words") or []
+            if ws:
+                # a word with no timing (a number the aligner couldn't place) goes with the word before it
+                kept, last = [], side(None, s.get("start"))
+                for w in ws:
+                    last = side(w.get("start"), s.get("start")) if w.get("start") is not None else last
+                    if last == before:
+                        kept.append(dict(w))
+                if not kept:
+                    continue
+                ns = dict(s, words=kept, text=" ".join((w.get("word") or "").strip() for w in kept).strip())
+                timed = [w for w in kept if w.get("start") is not None]
+                if timed:
+                    ns["start"] = float(timed[0]["start"])
+                    ns["end"] = float(timed[-1].get("end") or timed[-1]["start"])
+            else:
+                if side(None, s.get("start")) != before:
+                    continue
+                ns = dict(s)
+            if rename:
+                for w in ns.get("words") or []:
+                    if w.get("speaker"):
+                        w["speaker"] = rename.get(w["speaker"], w["speaker"])
+                if ns.get("speaker"):
+                    ns["speaker"] = rename.get(ns["speaker"], ns["speaker"])
+            out.append(ns)
+        return out
+    return keep(a_segs, True) + keep(b_segs, False, mapping)
+
+
+def transcribe_shared(audio_path, cfg, hf_token, progress, share=None):
+    """transcribe(), but with `share` ({"vault", "root", "me", "host"}: a linked computer that's open and
+    ready) the recording is split so both computers work on it at once — when that's quicker. If the
+    other computer can't take its part, fails, or goes quiet, this computer does that part itself."""
+    if not share:
+        return transcribe(audio_path, cfg, hf_token, progress)
+    vault_, root, host = share["vault"], share["root"], share["host"]
+    name = host.get("computer") or "your other computer"
+    duration = audio_seconds(audio_path)
+    mname = cfg.get("whisper_model") or "large-v3-turbo"
+    plan = split_plan(duration, tx_speed(mname), host.get("speed") or {}, split_sync_secs(audio_path))
+    if not plan:
+        return transcribe(audio_path, cfg, hf_token, progress)
+    cut, half = plan["cut"], SPLIT_OVERLAP / 2
+    progress(f"Sending the second part to {name}…", 0)
+    try:
+        job = remote_send_part(vault_, root, share["me"], host, audio_path, (cut - half, duration + 5), cfg)
+    except Exception as e:
+        print(f"[app] couldn't hand part of the recording to {name}: {e}", file=sys.stderr)
+        return transcribe(audio_path, cfg, hf_token, progress)
+    jid = job["id"]
+    _SPLIT_ACTIVE.add(jid)
+    there = {"st": None, "seen": time.time(), "t": None}
+
+    def look():
+        st = remote_status(vault_, root, jid)
+        if st and st.get("time") != there["t"]:
+            there.update(st=st, t=st.get("time"), seen=time.time())
+        return there["st"] or {}
+
+    def their_pct():
+        st = there["st"] or {}
+        if st.get("status") in ("partdone",):
+            return 100.0
+        return float(st["pct"]) if st.get("status") == "transcribing" and isinstance(st.get("pct"), (int, float)) \
+            else 0.0
+    mine_share = plan["mine"] / max(plan["mine"] + plan["theirs"], 1)
+    last_look = [0.0]
+
+    def prog(text, pct=None):
+        if time.time() - last_look[0] > 5:
+            last_look[0] = time.time()
+            _quiet(look)
+        mine = float(pct) if isinstance(pct, (int, float)) else None
+        both = None if mine is None else mine * mine_share + their_pct() * (1 - mine_share)
+        progress(f"{text.rstrip('…')} — first part here; {name}: {their_pct():.0f}%…", both)
+    ok = False
+    try:
+        extra_a = {}
+        a_segs, _dur_a, diar_a, al_a = transcribe(audio_path, dict(cfg, clip=[0.0, cut + half], want_voices=True),
+                                                  hf_token, prog, extra=extra_a)
+        res = None
+        while res is None:                         # this part's done: wait for the other computer's
+            check_cancelled()
+            st = look()
+            stage = st.get("status")
+            if stage == "partdone":
+                res = remote_part_result(vault_, root, jid)
+                if res is None and time.time() - there["seen"] > SPLIT_QUIET:
+                    break                          # says it's done, but the result never synced here
+            elif stage in ("failed", "cancelled"):
+                print(f"[app] {name} couldn't do its part: {st.get('error') or stage}", file=sys.stderr)
+                break
+            elif stage != "transcribing" and time.time() - there["seen"] > SPLIT_START_WAIT:
+                break                              # never started there (busy, asleep, closed)
+            elif stage == "transcribing" and time.time() - there["seen"] > SPLIT_QUIET:
+                break                              # started, then went quiet
+            if res is None:
+                p = their_pct()
+                eta = st.get("eta") if stage == "transcribing" else None
+                set_eta(eta)
+                progress(f"First part done — waiting for {name} to finish the second part"
+                         + (f" ({p:.0f}%)" if stage == "transcribing" else " (it hasn't started yet)") + "…",
+                         mine_share * 100 + p * (1 - mine_share))
+                time.sleep(3)
+        if res is not None:
+            b_segs, diar_b, al_b, b_voices = res.get("segments") or [], res.get("diarized"), res.get("aligned"), \
+                res.get("voices")
+        else:                                      # do the second part here after all
+            remote_cancel(root, jid)
+            remote_drop_audio(root, jid)
+            extra_b = {}
+
+            def prog_b(text, pct=None):
+                progress(f"{text.rstrip('…')} — second part, here ({name} couldn't)…",
+                         None if not isinstance(pct, (int, float)) else 50 + pct / 2)
+            b_segs, _dur_b, diar_b, al_b = transcribe(audio_path, dict(cfg, clip=[cut - half, duration + 5],
+                                                                       want_voices=True), hf_token, prog_b,
+                                                      extra=extra_b)
+            b_voices = extra_b.get("voices")
+        segs = split_join(a_segs, b_segs, cut, extra_a.get("voices"), b_voices)
+        ok = True
+        return segs, duration, bool(diar_a and diar_b), bool(al_a and al_b)
+    finally:
+        _SPLIT_ACTIVE.discard(jid)
+        if ok:
+            remote_cleanup(root, jid)
+        else:                                      # cancelled or failed here: call the other part off too
+            _quiet(remote_cancel, root, jid)
+            _quiet(remote_drop_audio, root, jid)
 
 
 def desktop_notify(title, message):
@@ -3822,9 +4136,9 @@ def _win_private_clip(text):
         user32.CloseClipboard()
 
 
-def _quiet(fn, *a):
+def _quiet(fn, *a, **k):
     try:
-        fn(*a)
+        fn(*a, **k)
     except Exception:
         pass
 
@@ -6869,7 +7183,7 @@ def checkpoint_for(audio_path, cfg, diarize):
     full = os.path.abspath(audio_path)
     who = json.dumps([full, st.st_size, st.st_mtime_ns, cfg.get("whisper_model") or "large-v3-turbo",
                       cfg.get("language") or "", bool(diarize), cfg.get("min_speakers"), cfg.get("max_speakers"),
-                      CHUNK_SECS, CKPT_VERSION])
+                      CHUNK_SECS, CKPT_VERSION] + ([list(cfg["clip"])] if cfg.get("clip") else []))
     name = _ckpt_tag("path:" + os.path.normcase(full))[:16] + "-" + _ckpt_tag("run:" + who)[:16]
     key = base64.urlsafe_b64encode(hmac.new(_CKPT["secret"], ("key:" + who).encode("utf-8"),
                                             hashlib.sha256).digest()).decode()
@@ -7082,7 +7396,16 @@ def _start_worker_log(audio_path):
 WORKER_RETRIES = 2                 # a worker that dies (or hangs) mid-way is started again this many times
 
 
-def transcribe(audio_path, cfg, hf_token, progress):
+def _clip_secs(cfg, audio_path):
+    """How much audio a transcription covers: the part (cfg["clip"]) or the whole recording."""
+    whole = audio_seconds(audio_path)
+    if not cfg.get("clip"):
+        return whole
+    c0, c1 = (float(x) for x in cfg["clip"][:2])
+    return max(1.0, (min(c1, whole) if whole else c1) - c0)
+
+
+def transcribe(audio_path, cfg, hf_token, progress, extra=None):
     """progress(text, percent). Runs WhisperX in its own process on this computer, so it can be
     stopped instantly (the session was discarded, the queue job was cancelled) and its memory is
     fully released afterwards. The audio never leaves the computer; results come back over a pipe.
@@ -7098,7 +7421,10 @@ def transcribe(audio_path, cfg, hf_token, progress):
     if ai_engine(cfg) == "builtin":
         ENGINE.make_room(cfg)          # a computer short on memory unloads the AI while it transcribes
     if os.environ.get("SESSION_SCRIBE_INPROC_TRANSCRIBE"):
-        return transcribe_here(audio_path, cfg, hf_token, progress, ckpt)
+        out = transcribe_here(audio_path, cfg, hf_token, progress, ckpt)
+        if extra is not None:
+            extra["voices"] = getattr(transcribe_here, "last_voices", None)
+        return out
     _SleepWatch.start()
     keep_awake(True)
     try:
@@ -7143,6 +7469,8 @@ def transcribe(audio_path, cfg, hf_token, progress):
                           f"{code}). If this keeps happening, the computer may be running out of memory "
                           "— try a smaller speech model in Settings. Details: Settings → “Transcription log”. "
                           "What was finished is kept: starting it again carries on from there.")
+    if extra is not None:
+        extra["voices"] = result.get("voices")
     return result["segments"], result["duration"], result["diarized"], result["aligned"]
 
 
@@ -7192,8 +7520,9 @@ def _transcribe_run(audio_path, cfg, hf_token, progress, ckpt, attempt=0):
         mname = cfg.get("whisper_model") or "large-v3-turbo"
         job = {"audio": audio_path, "hf_token": hf_token or "", "parent_pid": os.getpid(),
                "cfg": dict({k: cfg.get(k) for k in ("whisper_model", "language", "batch_size", "whisper_threads",
-                                                    "min_speakers", "max_speakers") if cfg.get(k) is not None},
-                           timing=timing_tx(mname), duration_hint=audio_seconds(audio_path)),
+                                                    "min_speakers", "max_speakers", "clip", "want_voices")
+                            if cfg.get(k) is not None},
+                           timing=timing_tx(mname), duration_hint=_clip_secs(cfg, audio_path)),
                "ckpt": ckpt}
         p.stdin.write((json.dumps(job) + "\n").encode("utf-8"))
         p.stdin.flush()
@@ -7349,7 +7678,7 @@ def transcribe_worker_main():
                                                                                eta=getattr(_TASK, "eta", None)),
                                                    job.get("ckpt"))
         send(t="r", segments=segs, duration=dur, diarized=diar, aligned=aligned,
-             timing=getattr(transcribe_here, "last_timing", None))
+             timing=getattr(transcribe_here, "last_timing", None), voices=getattr(transcribe_here, "last_voices", None))
     except ModuleNotFoundError as e:
         send(t="e", msg=friendly_error(e), missing_module=getattr(e, "name", None) or "whisperx")
     except Exception as e:
@@ -7538,6 +7867,11 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
             model = load_model()
         plan.begin("read", "Reading the recording…")
         audio = _stage("reading the audio file (FFmpeg)", whisperx.load_audio, audio_path)
+        clip_at = 0.0
+        if cfg.get("clip"):                                # one part of a recording shared between two computers
+            c0, c1 = (float(x) for x in cfg["clip"][:2])
+            clip_at = max(0.0, c0)
+            audio = audio[int(clip_at * sr):max(int(clip_at * sr) + sr, int(c1 * sr))]
         n = len(audio)
         duration = n / sr
         if bounds and saved.get("n") != n:                 # not the same audio after all: start over
@@ -7611,11 +7945,13 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
         aligned = any(w.get("start") is not None for s in segments for w in s.get("words") or [])
         result = {"segments": segments}
         diarized = False
+        voices = None
         if diarize:
             if spk_done is not None:
                 plan.begin("spk_load", "Speakers were already identified…")
                 import pandas as pd
                 segs = pd.DataFrame(spk_done["rows"], columns=["start", "end", "speaker"])
+                voices = spk_done.get("voices")
             else:
                 plan.begin("spk_load", "Loading the speaker model…")
                 DP = getattr(whisperx, "DiarizationPipeline", None)
@@ -7643,13 +7979,23 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
                 if hasattr(dm, "model"):
                     dm.model = _HookedPipeline(dm.model, hook)
                 plan.begin("spk", "Identifying speakers…")
-                segs = _stage("identifying speakers", _with_progress, lambda f: None, duration, dm, audio,
-                              min_speakers=int(cfg.get("min_speakers", 2)),
+                # a part shared with another computer also asks for each speaker's voiceprint, so the two
+                # parts' speakers can be matched up (WhisperX versions without it just give the speakers)
+                segs = _stage("identifying speakers", _with_progress, lambda f: None, duration,
+                              _call_with_optional, dm, {"return_embeddings": True} if cfg.get("want_voices") else {},
+                              audio, min_speakers=int(cfg.get("min_speakers", 2)),
                               max_speakers=int(cfg.get("max_speakers", 2)))
+                if isinstance(segs, tuple):
+                    segs, emb = segs[0], (segs[1] if len(segs) > 1 else None)
+                    try:
+                        voices = {str(k): [float(x) for x in v] for k, v in (emb or {}).items()}
+                    except Exception:
+                        voices = None
                 try:
                     ck.save("spk", {"rows": [{"start": float(r["start"]), "end": float(r["end"]),
                                               "speaker": str(r["speaker"])}
-                                             for r in segs[["start", "end", "speaker"]].to_dict("records")]})
+                                             for r in segs[["start", "end", "speaker"]].to_dict("records")],
+                                    "voices": voices})
                 except Exception:
                     pass
                 del dm
@@ -7662,7 +8008,11 @@ def transcribe_here(audio_path, cfg, hf_token, progress, ckpt=None):
     # a resumed run's times cover only part of the recording: not learned (they'd skew the estimates)
     transcribe_here.last_timing = None if resumed else {
         "device": device, "audio_secs": duration, "times": {k: round(v, 2) for k, v in plan.times.items()}}
-    return result["segments"], duration, diarized, aligned
+    transcribe_here.last_voices = voices
+    segments = result["segments"]
+    if clip_at:
+        segments = _shift_segments(segments, clip_at)     # times are the whole recording's, not the part's
+    return segments, duration, diarized, aligned
 
 
 def words_to_turns(segments, pause=2.0, smooth=True, min_dur=0.5, embed_gap=0.3):
@@ -9303,6 +9653,28 @@ def list_models(cfg, timeout=30):
     return [m.get("id") for m in data.get("data", []) if m.get("id")]
 
 
+def lmstudio_model_names(url, timeout=3):
+    """The AI models LM Studio has on this computer (every downloaded chat model, loaded or not), for the
+    model pickers in Settings. Older LM Studio versions only list the loaded ones. [] if it isn't running."""
+    base = (url or "").strip().rstrip("/")
+    if not base:
+        return []
+    root = base[:-3] if base.endswith("/v1") else base
+    try:
+        models = _http_json(root + "/api/v1/models", timeout=timeout).get("models") or []
+        names = [m.get("key") for m in models if m.get("key") and m.get("type", "llm") == "llm"]
+        if names:
+            return sorted(set(names), key=str.lower)
+    except Exception:
+        pass
+    try:
+        data = _http_json(base + "/models", timeout=timeout).get("data") or []
+    except Exception:
+        return []
+    return sorted({m.get("id") for m in data if m.get("id") and "embed" not in m.get("id").lower()},
+                  key=str.lower)
+
+
 _LM_LOADED = {"key": None, "at": 0.0}
 
 
@@ -9851,14 +10223,16 @@ def current_plan(client):
 
 NOTE_USED_RE = re.compile(r"(?im)^\s*therapeutic interventions used\s*:?\s*$")
 NOTE_PLANNED_RE = re.compile(r"(?im)^\s*planned interventions\b[^\n]*$")
+NOTE_RISK_RE = re.compile(r"(?im)^\s*risk assessment\s*:[ \t]*")
 
 
 def note_sections(text):
-    """A progress note's parts: (paragraph, interventions used, planned interventions).
-    The lists are '' when the note doesn't have them (older or imported notes)."""
+    """A progress note's parts: (paragraph, interventions used, planned interventions, risk assessment) —
+    TheraNest's Session Focus, Therapeutic Intervention, Planned Intervention and Risk Assessment boxes.
+    The later parts are '' when the note doesn't have them (older or imported notes)."""
     text = text or ""
-    u, pl = NOTE_USED_RE.search(text), NOTE_PLANNED_RE.search(text)
-    cuts = sorted(m.start() for m in (u, pl) if m)
+    u, pl, rk = NOTE_USED_RE.search(text), NOTE_PLANNED_RE.search(text), NOTE_RISK_RE.search(text)
+    cuts = sorted(m.start() for m in (u, pl, rk) if m)
     body = text[:cuts[0]] if cuts else text
 
     def part(m):
@@ -9866,7 +10240,7 @@ def note_sections(text):
             return ""
         nxt = [c for c in cuts if c > m.start()]
         return text[m.end():nxt[0] if nxt else len(text)].strip()
-    return body.strip(), part(u), part(pl)
+    return body.strip(), part(u), part(pl), part(rk)
 
 
 def plan_for_ehr(text):
@@ -13327,6 +13701,160 @@ def hello_disable():
         pass
 
 
+# ---- Fill TheraNest from Chrome ---------------------------------------------------------------------------
+# The Session Scribe Chrome extension (browser-extension/) fills TheraNest's boxes from a note. It talks only
+# to this app, on this computer (127.0.0.1); nothing goes anywhere else, and TheraNest gets the text the same
+# way as if you'd typed it. The app hands over one document at a time, only after you click "Send to browser"
+# on it, for 2 minutes (like the clipboard), and never while locked. Every request needs the pairing code's
+# secret (made in Settings, kept here only as a hash); web pages can't get in (no CORS, Host checked).
+BRIDGE_PORT = 47821
+BRIDGE_ARM_SECS = 120
+BRIDGE_PARTS = ("paragraph", "used", "planned", "risk", "note", "overview", "plan")   # the extension's box names
+
+
+def bridge_new_code(port=BRIDGE_PORT):
+    """A new pairing code ("SS1-<port>-<secret>") and the hash the app keeps of its secret."""
+    secret = secrets.token_urlsafe(18)
+    return f"SS1-{port}-{secret}", hashlib.sha256(secret.encode()).hexdigest()
+
+
+class BrowserBridge:
+    """The extension's door into the app: GET /v1/status (no patient text), GET /v1/fill (the document you
+    sent, while it's ready), POST /v1/done (it was filled in: the app stops offering it)."""
+
+    def __init__(self, token_hash, is_locked=lambda: False, on_event=None, port=BRIDGE_PORT):
+        self.token_hash = token_hash or ""
+        self.is_locked = is_locked
+        self.on_event = on_event or (lambda kind, info: None)
+        self.port = port
+        self._lock = threading.Lock()
+        self._ready = None                     # {"code", "what", "date", "parts", "until"}
+        self._fails = collections.deque()       # times of wrong secrets (a guesser is shut out for a minute)
+        self._srv = None
+
+    # -- what's on offer (called from the app)
+    def arm(self, code, what, date, parts, secs=BRIDGE_ARM_SECS):
+        parts = {k: v.strip() for k, v in (parts or {}).items() if k in BRIDGE_PARTS and (v or "").strip()}
+        with self._lock:
+            self._ready = {"code": code or "", "what": what or "", "date": date or "", "parts": parts,
+                           "until": time.time() + secs} if parts else None
+        return bool(parts)
+
+    def disarm(self):
+        with self._lock:
+            self._ready = None
+
+    def ready(self):
+        with self._lock:
+            r = self._ready
+            if r and time.time() >= r["until"]:
+                self._ready = r = None
+            return dict(r) if r else None
+
+    # -- the server
+    def start(self):
+        if self._srv is not None:
+            return self.port
+        import http.server
+        bridge = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            server_version = "SessionScribe"
+            sys_version = ""
+
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None):
+                body = json.dumps(obj if obj is not None else {}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _allowed(self):
+                """Only the paired extension: right Host (no DNS rebinding), no web page origin, right secret."""
+                host = (self.headers.get("Host") or "").lower()
+                if host not in (f"127.0.0.1:{bridge.port}", f"localhost:{bridge.port}"):
+                    self._send(403, {"error": "wrong host"})
+                    return False
+                origin = self.headers.get("Origin") or ""
+                if origin and not origin.startswith("chrome-extension://"):
+                    self._send(403, {"error": "not from the extension"})
+                    return False
+                now = time.time()
+                with bridge._lock:
+                    while bridge._fails and now - bridge._fails[0] > 60:
+                        bridge._fails.popleft()
+                    if len(bridge._fails) >= 5:
+                        self._send(429, {"error": "too many wrong pairing codes — wait a minute"})
+                        return False
+                secret = self.headers.get("X-Session-Scribe-Token") or ""
+                good = bool(bridge.token_hash) and hmac.compare_digest(
+                    hashlib.sha256(secret.encode()).hexdigest(), bridge.token_hash)
+                if not good:
+                    if secret:              # only a wrong secret counts (a web page can't send one at all)
+                        with bridge._lock:
+                            bridge._fails.append(now)
+                    self._send(401, {"error": "not paired — enter the pairing code from Session Scribe's Settings"})
+                    return False
+                return True
+
+            def do_OPTIONS(self):                       # a web page's CORS preflight: never allowed
+                self._send(403, {"error": "not allowed"})
+
+            def do_GET(self):
+                if not self._allowed():
+                    return
+                locked = bool(bridge.is_locked())
+                r = None if locked else bridge.ready()
+                if self.path == "/v1/status":
+                    return self._send(200, {"app": APP_NAME, "locked": locked, "ready": r and {
+                        "code": r["code"], "what": r["what"], "date": r["date"], "parts": sorted(r["parts"]),
+                        "expires_in": max(0, int(r["until"] - time.time()))}})
+                if self.path == "/v1/fill":
+                    if locked:
+                        return self._send(423, {"error": "Session Scribe is locked"})
+                    if not r:
+                        return self._send(404, {"error": "nothing sent — click Send to browser in Session Scribe"})
+                    bridge.on_event("fetched", {"code": r["code"], "what": r["what"]})
+                    return self._send(200, {"code": r["code"], "what": r["what"], "date": r["date"],
+                                            "parts": r["parts"]})
+                self._send(404, {"error": "no such thing"})
+
+            def do_POST(self):
+                if not self._allowed():
+                    return
+                if self.path != "/v1/done":
+                    return self._send(404, {"error": "no such thing"})
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    info = json.loads(self.rfile.read(min(n, 4096)) or b"{}") if n else {}
+                except (ValueError, OSError):
+                    info = {}
+                r = bridge.ready()
+                bridge.disarm()
+                bridge.on_event("filled", {"code": r["code"] if r else "", "what": r["what"] if r else "",
+                                           "boxes": int(info.get("boxes") or 0) if isinstance(info, dict) else 0})
+                self._send(200, {"ok": True})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        srv.daemon_threads = True
+        self.port = srv.server_address[1]
+        self._srv = srv
+        threading.Thread(target=srv.serve_forever, daemon=True, name="browser-bridge").start()
+        return self.port
+
+    def stop(self):
+        srv, self._srv = self._srv, None
+        self.disarm()
+        if srv is not None:
+            _quiet(srv.shutdown)
+            _quiet(srv.server_close)
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -15216,8 +15744,12 @@ def run_gui():
                 tidied = tidy_all_imported(vault)     # once per imported record, all patients
             except Exception:
                 pass                                   # never block opening the app over this
+            self.bridge = None
+            err = self.bridge_start()                  # Fill TheraNest from Chrome, if turned on (127.0.0.1 only)
             self.refresh_clients()
             self.show_home()
+            if err:
+                self.set_status(err)
             if any(tidied):
                 self.set_status(f"Tidied {tidied[0]} previously imported note(s)"
                                 + (f" and {tidied[1]} treatment plan(s)" if tidied[1] else "")
@@ -16161,14 +16693,14 @@ def run_gui():
                     self.setup_win["log"](m[1])
 
         # ------------------------------------------------------ clipboard
-        def copy(self, text, what):
+        def copy(self, text, what, where="TheraNest"):
             if not (text or "").strip():
                 return
             if not set_private_clipboard(text):
                 root.clipboard_clear()
                 root.clipboard_append(text)
             self.clip = text
-            self.set_status(f"{what} copied — paste it into TheraNest. The clipboard clears in 2 minutes.")
+            self.set_status(f"{what} copied — paste it into {where}. The clipboard clears in 2 minutes.")
             self._clip_timer()
 
         def _text_copy(self, w, cut=False):
@@ -16205,9 +16737,10 @@ def run_gui():
                     return messagebox.showinfo(APP_NAME, f"This note has no “{label}” section. (Notes written "
                                                          "before this was added, and imported notes, don't.)")
                 self.copy(part, label)
-            return [("Note paragraph only", lambda: pick(0, "Note paragraph")),
+            return [("Session focus (the paragraph)", lambda: pick(0, "Session focus")),
                     ("Therapeutic Interventions Used", lambda: pick(1, "Therapeutic Interventions Used")),
-                    ("Planned Interventions (For future sessions)", lambda: pick(2, "Planned Interventions"))]
+                    ("Planned Interventions (For future sessions)", lambda: pick(2, "Planned Interventions")),
+                    ("Risk Assessment", lambda: pick(3, "Risk Assessment"))]
 
         def note_copy_menu(self, parent, get):
             """'Copy part ▾': the paragraph, or either interventions list, for TheraNest's separate boxes."""
@@ -16226,6 +16759,61 @@ def run_gui():
             except tk.TclError:
                 pass
             self.clip = None
+
+        # ------------------------------------------ Fill TheraNest from Chrome
+        def bridge_start(self):
+            """Open the extension's door (127.0.0.1 only) if it's turned on and paired. Returns an error or ''."""
+            if not (cfg.get("browser_fill") and cfg.get("browser_fill_hash")):
+                return ""
+            b = getattr(self, "bridge", None)
+            if b is not None:
+                b.token_hash = cfg["browser_fill_hash"]
+                return ""
+            b = BrowserBridge(cfg["browser_fill_hash"], is_locked=lambda: self.locked,
+                              on_event=lambda kind, info: self.msgs.put(("call", lambda: self._bridge_event(kind, info))),
+                              port=int(os.environ.get("SS_BRIDGE_PORT") or BRIDGE_PORT))
+            try:
+                b.start()
+            except OSError as e:
+                return f"Couldn't open port {b.port} on this computer ({e.strerror or e}). Is another copy running?"
+            self.bridge = b
+            return ""
+
+        def bridge_stop(self):
+            b, self.bridge = getattr(self, "bridge", None), None
+            if b is not None:
+                b.stop()
+
+        def send_to_browser(self, code, what, date, parts):
+            """Offer this document to the Chrome extension for 2 minutes (one at a time; locking takes it back)."""
+            err = self.bridge_start()
+            if err or getattr(self, "bridge", None) is None:
+                return messagebox.showinfo(APP_NAME, err or "Turn on Fill TheraNest from Chrome in Settings first, "
+                                                            "and pair the extension.")
+            if not self.bridge.arm(code, what, date, parts):
+                return messagebox.showinfo(APP_NAME, "There's nothing in this document to send yet.")
+            self.set_status(f"{code}: {what.lower()} is ready for the browser for 2 minutes — in TheraNest, click the "
+                            "Session Scribe button, then Fill.")
+
+        def _bridge_event(self, kind, info):
+            if kind == "filled":
+                n = info.get("boxes") or 0
+                self.set_status(f"{info.get('code') or ''}: {(info.get('what') or 'document').lower()} filled into "
+                                f"{n} TheraNest box{'es' if n != 1 else ''} — check it there before you save.")
+
+        def browser_button(self, parent, code, what, date, get_parts):
+            """'Send to browser' for a document (shown only when Fill TheraNest from Chrome is on)."""
+            if not cfg.get("browser_fill"):
+                return None
+            return ttk.Button(parent, text="⇢  Send to browser",
+                              command=lambda: self.send_to_browser(code, what, date, get_parts()))
+
+        @staticmethod
+        def note_parts(note, overview=""):
+            """A note's parts, by the names the extension's boxes use."""
+            para, used, planned, risk = note_sections(note)
+            return {"paragraph": para, "used": used, "planned": planned, "risk": risk, "note": note or "",
+                    "overview": overview or ""}
 
         # ----------------------------------------------------- navigation
         def show(self, builder, is_home=False, home_key=None):
@@ -17462,6 +18050,11 @@ def run_gui():
             set_text(t, plan["text"])
             bar.add(ttk.Button(bar, text="Copy plan for TheraNest", style="Accent.TButton",
                                command=lambda: self.copy(plan_for_ehr(plan["text"]), "Treatment plan")))
+            bb = self.browser_button(bar, client.get("code", ""), "Treatment plan",
+                                     fmt_date(plan.get("created", "")[:10]),
+                                     lambda: {"plan": plan_for_ehr(plan["text"])})
+            if bb is not None:
+                bar.add(bb)
             edit_btn = bar.add(ttk.Button(bar, text="Edit"))
             goals = plan_goals(plan["text"])
             items = []
@@ -17627,6 +18220,13 @@ def run_gui():
                 bar.add = lambda w, **k: (w.pack(side="left", padx=(0, px(8))), w)[1]     # (tests look for .add)
                 bar.add(ttk.Button(bar, text=f"Copy {label.split(' (')[0].lower()}", style="Accent.TButton",
                                    command=lambda: self.copy(d.get(key, ""), label)))
+                if key in ("note", "overview"):
+                    # the note and its overview go together: TheraNest has a box for each
+                    bb = self.browser_button(bar, client.get("code", ""), doc_labels(d.get("meta", {}))[0]
+                                             if d.get("meta", {}).get("source") != "imported" else label,
+                                             fmt_date(day), lambda: self.note_parts(d.get("note", ""), d.get("overview", "")))
+                    if bb is not None:
+                        bar.add(bb)
                 bar.add(ttk.Button(bar, text="Edit", command=lambda: self.start_wizard(client, sid, d)))
                 if key == "note" and d["meta"].get("source") == "imported":
                     bar.add(ttk.Button(bar, text="📁  Move to Documents…",
@@ -23783,8 +24383,12 @@ def run_gui():
             self.progress_panel(f, "Starting…", length=520, always=not w.get("error"),
                                 owner=("wizard", id(w))).pack(anchor="w", fill="x", pady=(0, px(10)))
             ttk.Label(f, text="You can switch to other patients and notes while this runs. When it's done, "
-                              "a button at the bottom of the window brings you back here.\nNothing is sent anywhere — "
-                              "the audio is processed by WhisperX on this computer.", style="Muted.TLabel",
+                              "a button at the bottom of the window brings you back here.\n" +
+                              ("The audio is processed by WhisperX on this computer, and a long recording may be "
+                               "shared with your other linked computer (encrypted, through your synced data "
+                               "folder) so both work on it at once." if self.split_partner() else
+                               "Nothing is sent anywhere — the audio is processed by WhisperX on this computer."),
+                      style="Muted.TLabel",
                       justify="left").pack(anchor="w", pady=(10, 0))
             self.err_box = ttk.Frame(f)
             self.err_box.pack(fill="x", pady=16)
@@ -23810,9 +24414,10 @@ def run_gui():
         def start_transcription(self):
             w = self.wizard
             job_cfg, token, path = dict(cfg), self.settings.get("hf_token", ""), w["audio"]
+            share = self.split_partner()
 
             def job(progress):
-                segs, dur, diar, aligned = transcribe(path, job_cfg, token, progress)
+                segs, dur, diar, aligned = transcribe_shared(path, job_cfg, token, progress, share)
                 turns = words_to_turns(segs, smooth=bool(job_cfg.get("smooth_flicker", True)))
                 return turns, dur, diar, aligned
 
@@ -23977,6 +24582,10 @@ def run_gui():
                 nav.add(self.note_copy_menu(nav, lambda: get_text(note)))
             nav.add(ttk.Button(nav, text=f"Copy {labels[1].lower()}",
                                command=lambda: self.copy(get_text(ov), labels[1])))
+            bb = self.browser_button(nav, w["client"].get("code", ""), labels[0], fmt_date(w.get("date") or ""),
+                                     lambda: self.note_parts(get_text(note), get_text(ov)))
+            if bb is not None:
+                nav.add(bb)
             nav.add(ttk.Button(nav, text="Save session ✓", style="Accent.TButton", command=self.save_wizard),
                     gap=px(24))
             if self.page_owns_task():          # drafts are being (re)written right now
@@ -25310,6 +25919,8 @@ def run_gui():
             code = client.get("code", "")
             job_cfg, token, path = dict(cfg), self.settings.get("hf_token", ""), it["path"]
             live = {}                                     # the live-progress sender, for a handed-over recording
+            # your own recording: the other computer may take part of it (one sent here is done here, whole)
+            share = None if it.get("remote_from") else self.split_partner()
 
             def job(progress):
                 live["tok"] = current_token()
@@ -25318,7 +25929,7 @@ def run_gui():
                     progress(t, pct)                      # this computer's own bar (and stops if cancelled)
                     if live.get("pub"):
                         live["pub"].update(t, pct)        # never blocks: written on its own thread
-                segs, dur, diar, aligned = transcribe(path, job_cfg, token, prog)
+                segs, dur, diar, aligned = transcribe_shared(path, job_cfg, token, prog, share)
                 turns = words_to_turns(segs, smooth=bool(job_cfg.get("smooth_flicker", True)))
                 return turns, dur, diar, aligned
 
@@ -25579,7 +26190,15 @@ def run_gui():
                                          else R.get("can_tr", False)),
                                      "can_write": isinstance(self.lm_status, list) and bool(self.lm_status),
                                      "busy": bool(Q["running"]), "os": platform_info()["label"],
-                                     "build": APP_BUILD}}
+                                     "build": APP_BUILD, "split": 1,
+                                     "speed": tx_speed(cfg.get("whisper_model") or "large-v3-turbo"),
+                                     "can_diarize": speakers_on(self.settings.get("hf_token", ""))},
+                            "part_running": next((o[1] for o in [getattr(self, "task_owner", None)]
+                                                  if isinstance(o, tuple) and len(o) == 2 and o[0] == "part"),
+                                                 None),
+                            "parts_waiting": [jid for jid, pt in self._rem().get("parts", {}).items()
+                                              if not pt.get("started")],
+                            "split_active": set(_SPLIT_ACTIVE)}
                     threading.Thread(target=self._remote_scan, args=(snap,), daemon=True).start()
             finally:
                 # poll faster while a handoff is actually moving, so both progress bars keep step
@@ -25620,7 +26239,8 @@ def run_gui():
                         reason = None
                         if not remote_audio_ready(rr, j):
                             reason = "syncing"             # the recording itself is still arriving here
-                        elif not os.path.exists(os.path.join(vault.clients_dir, j.get("client_id", "") + ".enc")):
+                        elif not j.get("part") and not os.path.exists(
+                                os.path.join(vault.clients_dir, j.get("client_id", "") + ".enc")):
                             reason = "profile"             # the patient profile hasn't synced in yet
                         if reason:
                             if not running and snap["ackd"].get(j["id"]) != reason:
@@ -25650,10 +26270,20 @@ def run_gui():
                                     or age > REMOTE_CALLOFF_SECS):
                                 remote_cleanup(rr, j["id"])
                                 res.setdefault("cleaned", []).append(j["id"])
+                        elif j.get("part"):
+                            # part of a recording this computer is transcribing with the other one: if nothing
+                            # here is waiting for it any more (the app was closed mid-way), call it off
+                            if j["id"] not in snap["split_active"] and \
+                                    time.time() - _iso_secs(j.get("created")) > 120:
+                                remote_cancel(rr, j["id"])
+                                remote_drop_audio(rr, j["id"])
                         elif snap["rebuild"] and j["id"] not in snap["out"]:
                             res["mine"].append(j)           # sent before the app was last closed
                 if snap.get("running") and remote_cancelled(rr, snap["running"]):
                     res["kill"] = snap["running"]
+                if snap.get("part_running") and remote_cancelled(rr, snap["part_running"]):
+                    res["kill_part"] = snap["part_running"]
+                res["drop_parts"] = [jid for jid in snap.get("parts_waiting", ()) if remote_cancelled(rr, jid)]
                 res["drop"] = [jid for jid in snap.get("waiting_in", ()) if remote_cancelled(rr, jid)]
                 if snap.get("update_due"):
                     try:
@@ -25719,6 +26349,22 @@ def run_gui():
                     self.remote_drop_incoming(it, "cancelled")
                     if self._q()["running"]:
                         root.after(300, self.queue_next)
+            if res.get("kill_part"):
+                jid = res["kill_part"]
+                if self.cancel_task(("part", jid), "Part of a recording was called off on the other computer "
+                                                   "— stopped."):
+                    pt = self._rem().get("parts", {}).pop(jid, None)
+                    if pt:
+                        if pt.get("pub"):
+                            pt["pub"].close()
+                        self._part_wipe(pt)
+                    _quiet(remote_set_status, vault, remote_root(cfg), jid, "cancelled", host=platform.node())
+                    root.after(300, self._part_next)
+            for jid in res.get("drop_parts", ()):
+                pt = self._rem().get("parts", {}).pop(jid, None)
+                if pt and not pt.get("started"):
+                    self._part_wipe(pt)
+                    _quiet(remote_set_status, vault, remote_root(cfg), jid, "cancelled", host=platform.node())
             for j, path in res["incoming"]:
                 self.remote_take(j, path)
             changed = 0
@@ -26115,6 +26761,8 @@ def run_gui():
         # ---- worker side
         def remote_take(self, job, path):
             """A recording sent here from the other computer: run it through this computer's queue."""
+            if job.get("part"):
+                return self.remote_take_part(job, path)
             R, Q = self._rem(), self._q()
             if job["id"] in R["taken"] or any(it.get("remote_job") == job["id"] for it in Q["items"]):
                 return
@@ -26140,6 +26788,108 @@ def run_gui():
                 root.after(300, self.queue_next)
             else:
                 self.queue_refresh()
+
+        # ---- one recording, two computers (see transcribe_shared)
+        def split_partner(self):
+            """The linked computer to share a recording's transcription with, if one is open and ready
+            (called on the UI thread, before the transcription starts). None = do it all here."""
+            if not cfg.get("split_share", True) or vault.fernet is None:
+                return None
+            if self._q().get("split"):                    # the queue is already shared out recording by
+                return None                               # recording: both computers are busy with their own
+            diarize = speakers_on(self.settings.get("hf_token", ""))
+            ready = [h for h in self._rem()["hosts"]
+                     if h.get("online") and h.get("split") and h.get("accepting") and h.get("can_transcribe")
+                     and not h.get("busy") and isinstance(h.get("speed"), dict)
+                     and (h.get("can_diarize") or not diarize)]
+            if not ready:
+                return None
+            h = min(ready, key=lambda h: float(h["speed"].get("per_min") or 1e9))
+            return {"vault": vault, "root": remote_root(cfg), "me": computer_id(cfg), "host": dict(h)}
+
+        def remote_take_part(self, job, path):
+            """Worker: part of a recording the other computer is transcribing too. It's transcribed here
+            and only the transcript goes back; it never becomes a session on this computer."""
+            R = self._rem()
+            parts = R.setdefault("parts", {})
+            if job["id"] in parts:
+                return
+            R["taken"].add(job["id"])
+            parts[job["id"]] = {"job": job, "path": path}
+            _quiet(remote_set_status, vault, remote_root(cfg), job["id"], "queued", host=platform.node())
+            self.set_status(f"{job.get('from_name') or 'Your other computer'} asked for help transcribing a "
+                            "recording — working on part of it here.")
+            self._part_next()
+
+        def _part_wipe(self, pt):
+            p = pt.get("path")
+            if p and os.path.dirname(os.path.abspath(p)) == os.path.abspath(os.path.join(LOCAL_DIR, "remote-audio")):
+                _quiet(wipe_file, p)
+            remote_drop_audio(remote_root(cfg), pt["job"]["id"])
+
+        def _part_next(self):
+            parts = self._rem().get("parts", {})
+            pt = next((x for x in parts.values() if not x.get("started")), None)
+            if pt is None:
+                return
+            job, rr = pt["job"], remote_root(cfg)
+            jid = job["id"]
+            if remote_cancelled(rr, jid):
+                parts.pop(jid, None)
+                self._part_wipe(pt)
+                _quiet(remote_set_status, vault, rr, jid, "cancelled", host=platform.node())
+                return root.after(100, self._part_next)
+            job_cfg = dict(cfg, clip=job["clip"], want_voices=True)
+            for k in ("language", "min_speakers", "max_speakers"):
+                if job.get(k) not in (None, ""):
+                    job_cfg[k] = job[k]
+            token, live = self.settings.get("hf_token", ""), {}
+
+            def work(progress):
+                live["tok"] = current_token()
+
+                def prog(t, pct=None):
+                    progress(t, pct)
+                    if live.get("pub"):
+                        live["pub"].update(t, pct)
+                extra = {}
+                segs, dur, diar, aligned = transcribe(pt["path"], job_cfg, token, prog, extra=extra)
+                return {"segments": segs, "duration": dur, "diarized": diar, "aligned": aligned,
+                        "voices": extra.get("voices")}
+
+            def finish(status, **extra):
+                if live.get("pub"):
+                    live["pub"].close()
+                parts.pop(jid, None)
+                self._part_wipe(pt)
+                checkpoint_clear(pt.get("path"))
+                _quiet(remote_set_status, vault, rr, jid, status, host=platform.node(), **extra)
+                root.after(200, self._part_next)
+
+            def done(res):
+                try:
+                    remote_write_part(vault, rr, jid, res)
+                except Exception as e:
+                    return finish("failed", error=f"Couldn't save the transcript: {e}")
+                finish("partdone")
+                self.set_status(f"Finished this computer's part of a recording for "
+                                f"{job.get('from_name') or 'your other computer'}.")
+
+            def failed(msg):
+                finish("failed", error=msg)
+            r = self.run_bg(work, done, failed, label=f"transcribing part of a recording for "
+                                                     f"{job.get('from_name') or 'your other computer'}",
+                            quiet=True, owner=("part", jid))
+            if r is True:
+                pt["started"] = True
+                _quiet(remote_set_status, vault, rr, jid, "transcribing", host=platform.node(), pct=0)
+
+                def alive():
+                    tok = live.get("tok")
+                    return tok is None or not tok.is_set()
+                live["pub"] = pt["pub"] = RemoteProgressPublisher(vault, rr, jid, "transcribing", alive=alive)
+            else:
+                root.after(5000, self._part_next)          # this computer is busy: try again shortly
 
         def test_engine(self, parent=None):
             """Settings: transcribe a few seconds of a generated tone (no patient data) through the very
@@ -26450,15 +27200,24 @@ def run_gui():
             oc.grid(row=7, column=1, columnspan=2, sticky="ew")
             remote_var = tk.BooleanVar(value=bool(cfg.get("remote_accept", True)))
             notify_var = tk.BooleanVar(value=bool(cfg.get("remote_notify", True)))
+            split_var = tk.BooleanVar(value=bool(cfg.get("split_share", True)))
 
             def save_remote():
                 cfg["remote_accept"], cfg["remote_notify"] = remote_var.get(), notify_var.get()
+                cfg["split_share"] = split_var.get()
                 save_config(cfg)
                 self._rem()["beat"] = 0                 # tell the other computer right away
             ttk.Checkbutton(oc, text="Run recordings sent from my other computer", variable=remote_var,
                             command=save_remote).pack(anchor="w")
             ttk.Checkbutton(oc, text="Notify me when they're done", variable=notify_var,
                             command=save_remote).pack(anchor="w", pady=(px(2), 0))
+            ttk.Checkbutton(oc, text="Transcribe together: split each recording with my other computer when "
+                                     "that's quicker", variable=split_var,
+                            command=save_remote).pack(anchor="w", pady=(px(2), 0))
+            ttk.Label(oc, text="Both computers work on the same recording at once — each takes a share that suits "
+                               "its speed — and it becomes one session here. Needs the other computer open, not "
+                               "busy, and set to run recordings sent from this one.",
+                      style="Caption.TLabel", wraplength=px(600), justify="left").pack(anchor="w", pady=(px(1), 0))
             hosts_lbl = ttk.Label(oc, text="", style="Muted.TLabel", wraplength=px(600), justify="left")
             hosts_lbl.pack(fill="x", pady=(px(4), 0))
 
@@ -26616,6 +27375,78 @@ def run_gui():
                 hw_off_b.config(command=hw_off)
                 hw_show()
                 win._hello = {"on": hw_on, "off": hw_off, "info": hw_info}
+
+            # ---- Fill TheraNest from Chrome (the extension in browser-extension/), per computer
+            bf = ttk.LabelFrame(outer, text="Fill TheraNest from Chrome", padding=px(10))
+            bf.pack(fill="x", pady=(px(10), 0))
+            ttk.Label(bf, text="The Session Scribe Chrome extension fills TheraNest's boxes from a note or plan when you "
+                               "click “⇢ Send to browser” on it. It talks only to Session Scribe on this computer — "
+                               "nothing goes anywhere else, and TheraNest gets the text as if you'd typed it. A document "
+                               "is offered for 2 minutes, one at a time, never while Session Scribe is locked, and only "
+                               "to the extension you paired.",
+                      style="Muted.TLabel", wraplength=px(760), justify="left").pack(anchor="w")
+            bf_var = tk.BooleanVar(value=bool(cfg.get("browser_fill")))
+            ttk.Checkbutton(bf, text="Let the extension fill TheraNest", variable=bf_var).pack(anchor="w", pady=(px(6), 0))
+            bf_info = ttk.Label(bf, text="", wraplength=px(760), justify="left")
+            bf_info.pack(anchor="w", pady=(px(6), 0))
+            bf_code = ttk.Entry(bf, width=52)
+            bf_row = Flow(bf, gap=px(8))
+            bf_row.pack(fill="x", pady=(px(6), 0))
+            bf_new = bf_row.add(ttk.Button(bf_row, text="New pairing code"))
+            bf_copy = bf_row.add(ttk.Button(bf_row, text="Copy code"))
+            ext_dir = os.path.join(APP_DIR, "browser-extension")
+            if os.path.isdir(ext_dir):              # a copy next to the program (the source folder)
+                bf_row.add(ttk.Button(bf_row, text="📁  Extension folder…", command=lambda: (
+                    open_path(ext_dir),
+                    bf_info.config(text="To add it to Chrome (once): open chrome://extensions, turn on Developer "
+                                        "mode, click Load unpacked and choose this browser-extension folder. Then "
+                                        "pin it, click it, and paste a pairing code."))))
+            ttk.Label(bf, text="The extension is a separate download (Session-Scribe-extension.zip): unzip it, then in "
+                               "Chrome open chrome://extensions, turn on Developer mode, click Load unpacked and "
+                               "choose the unzipped folder.",
+                      style="Caption.TLabel", wraplength=px(760), justify="left").pack(anchor="w", pady=(px(6), 0))
+
+            def bf_show(note=None):
+                on, paired = bool(cfg.get("browser_fill")), bool(cfg.get("browser_fill_hash"))
+                bf_info.config(text=note or ("Off on this computer." if not on else
+                                             "On — the extension is paired." if paired else
+                                             "On, but not paired yet: make a pairing code and paste it into the extension."))
+                bf_row.show(bf_new, on)
+                bf_row.show(bf_copy, on and bool(bf_code.get()))
+                if not (on and bf_code.get()):
+                    bf_code.pack_forget()
+
+            def bf_toggle(*_):
+                cfg["browser_fill"] = bool(bf_var.get())
+                save_config(cfg)
+                if cfg["browser_fill"]:
+                    bf_show(self.bridge_start() or None)
+                else:
+                    self.bridge_stop()
+                    bf_code.delete(0, "end")
+                    bf_show()
+
+            def bf_make():
+                if cfg.get("browser_fill_hash") and not messagebox.askyesno(
+                        APP_NAME, "Make a new pairing code? The extension stops working until you paste the new "
+                                  "code into it.", parent=win):
+                    return
+                code, h = bridge_new_code(int(os.environ.get("SS_BRIDGE_PORT") or BRIDGE_PORT))
+                cfg["browser_fill_hash"] = h
+                save_config(cfg)
+                err = self.bridge_start()
+                bf_code.config(state="normal")
+                bf_code.delete(0, "end")
+                bf_code.insert(0, code)
+                bf_code.config(state="readonly")
+                bf_code.pack(anchor="w", pady=(px(6), 0), before=bf_row)
+                bf_show(err or "Paste this code into the extension (click it in Chrome). It's shown only now — "
+                               "Session Scribe keeps just a fingerprint of it.")
+            bf_var.trace_add("write", bf_toggle)
+            bf_new.config(command=bf_make)
+            bf_copy.config(command=lambda: self.copy(bf_code.get(), "Pairing code", "the extension"))
+            bf_show()
+            win._browser_fill = {"var": bf_var, "new": bf_make, "code": bf_code, "info": bf_info}     # (for tests)
 
             # ---- document types for Write ▸ Import document
             dt = ttk.LabelFrame(outer, text="Document types (for Write ▸ Import document)", padding=px(10))
@@ -27013,7 +27844,7 @@ def run_gui():
                                                     + [x.strip() for x in extra_var.get().split(",") if x.strip()]),
                            "appearance": next((k for k, v in APPEARANCE.items() if v == appear_var.get()), "system"),
                            "date_format": next((k for k, v in DATE_FORMATS.items() if v == datefmt_var.get()), "iso"),
-                           "remote_accept": remote_var.get(),
+                           "remote_accept": remote_var.get(), "split_share": split_var.get(),
                            "touch_scroll": next((k for k, v in TOUCH_MODES.items() if v == touch_var.get()), "auto"),
                            "ai_names": bool(names_var.get())}
                 except NetworkBlocked as e:
@@ -27294,14 +28125,28 @@ def run_gui():
                 show_fit()
                 pr(4, 0, "AI model (built in)", mf)
                 pr(4, 2, "This computer", hwf)
-                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Combobox(
-                    pga, textvariable=sv["fast_model"], values=[""] + [m["name"] for m in model_files()],
-                    state="readonly"))
+                fcb = ttk.Combobox(pga, textvariable=sv["fast_model"], state="readonly",
+                                   values=[""] + [m["name"] for m in model_files()],
+                                   postcommand=lambda: fcb.config(values=[""] + [m["name"] for m in model_files()]))
+                pr(4, 4, "Fast model (Ask AI and checks)", fcb)
             else:
                 show_fit = lambda: None
                 pr(4, 0, "LM Studio address", ttk.Entry(pga, textvariable=sv["lmstudio_url"]))
-                pr(4, 2, "AI model (blank = loaded one)", ttk.Entry(pga, textvariable=sv["model"]))
-                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Entry(pga, textvariable=sv["fast_model"]))
+                # drop-downs of the models LM Studio has on this computer, re-read each time one opens
+                # (you can still type a name, e.g. while LM Studio isn't running)
+                lm_boxes = []
+
+                def lm_fill():
+                    names = lmstudio_model_names(sv["lmstudio_url"].get(), timeout=2)
+                    for cb in lm_boxes:
+                        cur = cb.get().strip()
+                        cb.config(values=[""] + names + ([cur] if cur and cur not in names else []))
+                for key, label in (("model", "AI model (blank = loaded one)"),
+                                   ("fast_model", "Fast model (Ask AI and checks)")):
+                    cb = ttk.Combobox(pga, textvariable=sv[key], postcommand=lm_fill)
+                    lm_boxes.append(cb)
+                    pr(4, 2 if key == "model" else 4, label, cb)
+                lm_fill()
             pr(4, 6, None, ttk.Label(pga, text="Optional. A quicker model — e.g. openai/gpt-oss-20b — answers Ask AI "
                                                "questions and runs the risk, goal, follow-up and score checks and "
                                                "pre-session briefs; notes, case overviews, plans and summaries stay "
@@ -27724,6 +28569,8 @@ def run_gui():
                 return
             self.locked = True
             self.clear_clipboard()
+            if getattr(self, "bridge", None) is not None:
+                self.bridge.disarm()                  # a document sent to the browser is taken back
             vault.save_local_index()
             vault.forget_plaintext()                  # nothing decrypted stays in memory while locked
             if self._alive(getattr(self, "_toast", None)):

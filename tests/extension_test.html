@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Session Scribe extension — content script test</title>
+<style>body { font: 14px system-ui; margin: 20px; } textarea, input, [contenteditable], iframe { display: block; margin: 6px 0 14px; width: 420px; }
+[contenteditable] { border: 1px solid #999; min-height: 40px; } iframe { height: 60px; border: 1px solid #999; }
+#out { white-space: pre; font: 13px ui-monospace, monospace; } h4 { margin: 10px 0 0; }</style>
+</head>
+<body>
+<!-- Part 1, teaching: a labelled textarea, a named input, a rich-text box, and an ever-changing id. -->
+<div id="taughtArea">
+  <label for="NoteText">Session Note</label><textarea id="NoteText"></textarea>
+  <input name="Interventions" type="text">
+  <label>Plan for next session<div contenteditable="true" id="ember4821"></div></label>
+  <textarea id="ctl00_x_123456" aria-label="Overview"></textarea>
+</div>
+<!-- Part 2, found by name: TheraNest-like headings above the boxes (not <label>s), one box an editor frame. -->
+<div id="tnArea" hidden>
+  <h4>Session Focus</h4>
+  <iframe id="focusEditor" srcdoc='<body contenteditable="true"></body><script>window.chrome = parent.chrome;</script><script src="../browser-extension/parts.js"></script><script src="../browser-extension/content.js"></script>'></iframe>
+  <div class="row"><div class="caption">Therapeutic Intervention</div><div class="field"><textarea id="tnUsed"></textarea></div></div>
+  <div class="row"><span>Planned Intervention</span><textarea id="tnPlanned"></textarea></div>
+  <h4>Risk Assessment</h4>
+  <div><textarea id="tnRisk"></textarea></div>
+</div>
+<div id="out">running…</div>
+<script>
+  // a stand-in for the Chrome extension API (storage in memory, messages to every frame's listener)
+  const store = {};
+  const listeners = [];
+  const sent = [];
+  window.chrome = {
+    storage: { local: {
+      get: async (keys) => Object.fromEntries([].concat(keys).filter((k) => k in store).map((k) => [k, JSON.parse(JSON.stringify(store[k]))])),
+      set: async (o) => { for (const k in o) store[k] = JSON.parse(JSON.stringify(o[k])); },
+    } },
+    runtime: {
+      onMessage: { addListener: (f) => listeners.push(f) },
+      sendMessage: (m) => sent.push(m),
+    },
+  };
+</script>
+<script src="../browser-extension/parts.js"></script>
+<script src="../browser-extension/content.js"></script>
+<script>
+(async () => {
+  const lines = [];
+  let pass = 0, fail = 0;
+  const ok = (name, cond, extra) => { cond ? pass++ : fail++; lines.push((cond ? "PASS " : "FAIL ") + name + (cond || !extra ? "" : "   [" + extra + "]")); };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fillAll = async (parts) => { sent.length = 0; for (const f of listeners) f({ type: "fill", parts }, {}, () => {}); await wait(150); };
+  const boxes = () => sent.reduce((n, m) => n + (m.boxes || 0), 0);
+  const T = window.__ssTest;
+
+  // ---------------- part 1: teaching
+  const note = document.getElementById("NoteText"), iv = document.querySelector("[name=Interventions]");
+  const plan = document.getElementById("ember4821"), ov = document.getElementById("ctl00_x_123456");
+  ok("page key ignores numbers", T.pageKey() === location.pathname.toLowerCase().replace(/\d+/g, "*"), T.pageKey());
+  await T.teach(note, "paragraph");
+  await T.teach(iv, "used");
+  await T.teach(plan, "planned");
+  await T.teach(ov, "overview");
+  const maps = store.maps[T.pageKey()];
+  ok("four boxes taught", maps && maps.length === 4, JSON.stringify(maps));
+  ok("a changing id isn't relied on", maps.find((d) => d.part === "overview").id === "" && maps.find((d) => d.part === "planned").id === "");
+  ok("a stable id is", maps.find((d) => d.part === "paragraph").id === "NoteText");
+  await T.teach(note, "note");
+  await T.teach(note, "paragraph");
+  ok("re-teaching a box replaces its part", store.maps[T.pageKey()].filter((d) => d.part === "paragraph").length === 1
+     && !store.maps[T.pageKey()].some((d) => d.part === "note"));
+
+  let inputs = 0, changes = 0;
+  note.addEventListener("input", () => inputs++);
+  note.addEventListener("change", () => changes++);
+  ov.id = "ctl00_x_999999";          // ids that change between visits
+  plan.id = "ember9999";
+  const parts = { paragraph: "Client attended and discussed sleep.", used: "- CBT\n- MI", planned: "- Sleep log",
+                  risk: "Patient denied SI/HI when asked.", overview: "Overview text.", note: "WHOLE" };
+  await fillAll(parts);
+  ok("textarea filled", note.value === parts.paragraph, note.value);
+  ok("one-line box gets the lines as 'a; b'", iv.value === "- CBT; - MI", JSON.stringify(iv.value));
+  ok("rich-text box filled", plan.innerText.trim() === "- Sleep log", plan.innerText);
+  ok("box with a changed id still found by its label", ov.value === "Overview text.", ov.value);
+  ok("the page heard input and change", inputs >= 1 && changes >= 1, inputs + "/" + changes);
+  ok("reported 4 boxes filled (nothing here is named like TheraNest's)", boxes() === 4, JSON.stringify(sent));
+  await T.teach(note, "forget");
+  ok("forgetting a box", !store.maps[T.pageKey()].some((d) => d.part === "paragraph"));
+
+  // ---------------- part 2: TheraNest's boxes found by name, nothing taught
+  document.getElementById("taughtArea").remove();
+  store.maps = {};
+  document.getElementById("tnArea").hidden = false;
+  const frame = document.getElementById("focusEditor");
+  for (let i = 0; i < 40 && !(frame.contentWindow && frame.contentWindow.__ssTest); i++) await wait(50);
+  ok("the editor frame has the content script", !!(frame.contentWindow && frame.contentWindow.__ssTest));
+  ok("a heading above a box is its name", T.nameOf(document.getElementById("tnRisk")) === "Risk Assessment",
+     T.nameOf(document.getElementById("tnRisk")));
+  await fillAll(parts);
+  const fbody = frame.contentDocument.body;
+  ok("Session Focus (an editor frame) gets the paragraph", fbody.innerText.trim() === parts.paragraph, fbody.innerText);
+  ok("Therapeutic Intervention gets the interventions used", document.getElementById("tnUsed").value === parts.used);
+  ok("Planned Intervention gets the planned interventions", document.getElementById("tnPlanned").value === parts.planned);
+  ok("Risk Assessment gets the risk assessment", document.getElementById("tnRisk").value === parts.risk);
+  ok("4 boxes reported, from two frames", boxes() === 4 && sent.length === 2, JSON.stringify(sent));
+  const before = document.getElementById("tnRisk").value;
+  await fillAll({ paragraph: "P2", used: "U2", planned: "", risk: "" });
+  ok("a part the document doesn't have leaves its box alone", document.getElementById("tnRisk").value === before
+     && document.getElementById("tnUsed").value === "U2");
+  ok("no patient text is ever stored", !/Client attended|denied SI|CBT|P2|U2/.test(JSON.stringify(store)), JSON.stringify(store));
+
+  lines.push("", `${pass}/${pass + fail} checks passed`);
+  document.getElementById("out").textContent = lines.join("\n");
+  document.title = fail ? "FAILED" : "PASSED";
+})().catch((e) => { document.getElementById("out").textContent = "ERROR " + e.stack; document.title = "FAILED"; });
+</script>
+</body>
+</html>

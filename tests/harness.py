@@ -18,6 +18,8 @@ SCR = os.path.dirname(os.path.abspath(__file__))
 
 class H:
     PROMPTS = []
+    MODELS = []        # the model each AI request asked for
+    FAIL_MODELS = set()  # models the mock AI refuses (as if they couldn't be loaded)
     RESP = []          # [(substring, reply)] — first match wins
     DEFAULT = "OK."
     ss = None
@@ -37,6 +39,11 @@ class H:
         open(os.path.join(FAKE, "whisperx", "__init__.py"), "w").write("")
         sys.path.insert(0, FAKE)
         os.environ["HOME"] = home or tempfile.mkdtemp()
+        # On Windows the app keeps this computer's settings (config.json, hello.json, the task queue) in
+        # %LOCALAPPDATA%\Session Scribe, not under HOME: point it at a throwaway folder too, or a test run
+        # overwrites the real settings (and the real data folder setting) of whoever runs the tests.
+        os.environ["LOCALAPPDATA"] = tempfile.mkdtemp()
+        os.environ["APPDATA"] = tempfile.mkdtemp()
         data = data_dir or tempfile.mkdtemp()
 
         class LM(http.server.BaseHTTPRequestHandler):
@@ -52,6 +59,15 @@ class H:
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                cls.MODELS.append(req.get("model"))
+                if req.get("model") in cls.FAIL_MODELS:          # a model that can't be loaded
+                    b = json.dumps({"error": f"model {req.get('model')} could not be loaded"}).encode()
+                    self.send_response(400); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                    return
+                if "messages" not in req:                         # LM Studio's own /api/v1/chat format
+                    req["messages"] = [{"role": "system", "content": req.get("system_prompt") or ""},
+                                       {"role": "user", "content": req.get("input") or ""}]
                 prompt = "\n".join(m["content"] for m in req["messages"])
                 cls.PROMPTS.append(prompt)
                 user = req["messages"][-1]["content"]
@@ -63,8 +79,12 @@ class H:
         spec = importlib.util.spec_from_file_location("ss", APPFILE)
         ss = importlib.util.module_from_spec(spec); sys.modules["ss"] = ss; spec.loader.exec_module(ss)
         cls.ss = ss
+        tmp = os.path.realpath(tempfile.gettempdir())
+        if not os.path.realpath(ss.LOCAL_DIR).startswith(tmp) or not os.path.realpath(ss.CONFIG_PATH).startswith(tmp):
+            sys.exit(f"harness: refusing to run — the app's settings folder is {ss.LOCAL_DIR}, not a temp folder")
         ss.save_config(dict(ss.DEFAULT_CONFIG, data_dir=data, vault_dir=os.path.join(data, "vault"),
-                            lmstudio_url=f"http://127.0.0.1:{srv.server_port}/v1", model="mock-model"))
+                            lmstudio_url=f"http://127.0.0.1:{srv.server_port}/v1", model="mock-model",
+                            ai_names=False))   # most tests check the hidden-names path; test_names.py the other
         import tkinter as tk
         from tkinter import messagebox
         for n in ("showinfo", "showerror", "showwarning"):
@@ -87,6 +107,19 @@ class H:
             es[1].event_generate("<Return>")
             for _ in range(40):
                 root.update(); time.sleep(0.05)
+            if not hasattr(root, "_app"):      # the key press didn't reach the window (e.g. it isn't in front)
+                def buttons(w, out):
+                    for c in w.winfo_children():
+                        if c.winfo_class() == "TButton":
+                            out.append(c)
+                        buttons(c, out)
+                    return out
+                for b in buttons(root, []):
+                    if str(b.cget("text")) in ("Create vault", "Unlock"):
+                        b.invoke()
+                        break
+                for _ in range(40):
+                    root.update(); time.sleep(0.05)
             app = root._app
             app.lm_status = ["mock-model"]
             import gc
@@ -142,6 +175,15 @@ class H:
     @classmethod
     def button(cls, root, text):
         return next((w for w in cls.widgets(root, "TButton") if text in str(w.cget("text"))), None)
+
+    @classmethod
+    def menu_action(cls, root, text):
+        """The command of the first "⋯" menu item (doc_menu) under root whose label contains text, or None."""
+        for mb in cls.widgets(root, "TMenubutton"):
+            for it in getattr(mb, "_entries", None) or []:
+                if it and not isinstance(it[1], (list, tuple)) and text in it[0]:
+                    return it[1]
+        return None
 
     @classmethod
     def texts(cls, root):
