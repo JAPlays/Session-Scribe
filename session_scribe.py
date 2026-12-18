@@ -9303,28 +9303,6 @@ def list_models(cfg, timeout=30):
     return [m.get("id") for m in data.get("data", []) if m.get("id")]
 
 
-def lmstudio_model_names(url, timeout=3):
-    """The AI models LM Studio has on this computer (every downloaded chat model, loaded or not), for the
-    model pickers in Settings. Older LM Studio versions only list the loaded ones. [] if it isn't running."""
-    base = (url or "").strip().rstrip("/")
-    if not base:
-        return []
-    root = base[:-3] if base.endswith("/v1") else base
-    try:
-        models = _http_json(root + "/api/v1/models", timeout=timeout).get("models") or []
-        names = [m.get("key") for m in models if m.get("key") and m.get("type", "llm") == "llm"]
-        if names:
-            return sorted(set(names), key=str.lower)
-    except Exception:
-        pass
-    try:
-        data = _http_json(base + "/models", timeout=timeout).get("data") or []
-    except Exception:
-        return []
-    return sorted({m.get("id") for m in data if m.get("id") and "embed" not in m.get("id").lower()},
-                  key=str.lower)
-
-
 _LM_LOADED = {"key": None, "at": 0.0}
 
 
@@ -27316,28 +27294,14 @@ def run_gui():
                 show_fit()
                 pr(4, 0, "AI model (built in)", mf)
                 pr(4, 2, "This computer", hwf)
-                fcb = ttk.Combobox(pga, textvariable=sv["fast_model"], state="readonly",
-                                   values=[""] + [m["name"] for m in model_files()],
-                                   postcommand=lambda: fcb.config(values=[""] + [m["name"] for m in model_files()]))
-                pr(4, 4, "Fast model (Ask AI and checks)", fcb)
+                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Combobox(
+                    pga, textvariable=sv["fast_model"], values=[""] + [m["name"] for m in model_files()],
+                    state="readonly"))
             else:
                 show_fit = lambda: None
                 pr(4, 0, "LM Studio address", ttk.Entry(pga, textvariable=sv["lmstudio_url"]))
-                # drop-downs of the models LM Studio has on this computer, re-read each time one opens
-                # (you can still type a name, e.g. while LM Studio isn't running)
-                lm_boxes = []
-
-                def lm_fill():
-                    names = lmstudio_model_names(sv["lmstudio_url"].get(), timeout=2)
-                    for cb in lm_boxes:
-                        cur = cb.get().strip()
-                        cb.config(values=[""] + names + ([cur] if cur and cur not in names else []))
-                for key, label in (("model", "AI model (blank = loaded one)"),
-                                   ("fast_model", "Fast model (Ask AI and checks)")):
-                    cb = ttk.Combobox(pga, textvariable=sv[key], postcommand=lm_fill)
-                    lm_boxes.append(cb)
-                    pr(4, 2 if key == "model" else 4, label, cb)
-                lm_fill()
+                pr(4, 2, "AI model (blank = loaded one)", ttk.Entry(pga, textvariable=sv["model"]))
+                pr(4, 4, "Fast model (Ask AI and checks)", ttk.Entry(pga, textvariable=sv["fast_model"]))
             pr(4, 6, None, ttk.Label(pga, text="Optional. A quicker model — e.g. openai/gpt-oss-20b — answers Ask AI "
                                                "questions and runs the risk, goal, follow-up and score checks and "
                                                "pre-session briefs; notes, case overviews, plans and summaries stay "
